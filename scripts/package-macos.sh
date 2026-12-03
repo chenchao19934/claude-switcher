@@ -1,6 +1,7 @@
 #!/bin/bash
 # Claude 切换器 - macOS 打包脚本（本地与 CI 共用）
 # 用法: bash scripts/package-macos.sh [版本号]
+#       PACKAGE_ARCH=arm64|x86_64 bash scripts/package-macos.sh [版本号]   # 交叉编译另一架构
 # 产物: build/ClaudeSwitcher-<版本>-macos-<架构>.zip
 #       build/ClaudeSwitcher-<版本>-macos-<架构>.dmg
 #       build/ClaudeSwitcher-<版本>-installer-kit.zip
@@ -20,7 +21,20 @@ esac
 APP_NAME="Claude切换器"
 BUILD="$ROOT/build"
 APP="$BUILD/$APP_NAME.app"
-ARCH="$(uname -m)"
+# 默认按本机架构打包。发布流水线用 PACKAGE_ARCH 在同一台 runner 上交叉编译另一架构，
+# 不依赖 GitHub 的 macOS arm64 托管 runner（容量不足时排不到）。
+HOST_ARCH="$(uname -m)"
+ARCH="${PACKAGE_ARCH:-$HOST_ARCH}"
+if [ -n "${PACKAGE_ARCH:-}" ]; then
+    case "$ARCH" in
+        arm64|x86_64) ;;
+        *) echo "✗ PACKAGE_ARCH 只支持 arm64 或 x86_64: $ARCH" >&2; exit 1 ;;
+    esac
+fi
+if [ "$ARCH" != "$HOST_ARCH" ] && { [ -n "${WIDGET_SIGN_IDENTITY:-}" ] || [ -n "${WIDGET_APP_GROUP:-}" ]; }; then
+    echo "✗ 小组件只能按本机架构构建，不能与交叉编译（PACKAGE_ARCH=${ARCH}）同时使用" >&2
+    exit 1
+fi
 case "$ARCH" in
     arm64)  ARCH_LABEL="arm64" ;;
     x86_64) ARCH_LABEL="x86_64" ;;
@@ -47,6 +61,11 @@ swiftc -O -parse-as-library -warnings-as-errors \
     "$ROOT/app/main.swift" "$ROOT/app/plugins/"*.swift \
     -o "$APP/Contents/MacOS/ClaudeSwitcher" \
     -framework SwiftUI -framework AppKit
+BUILT_ARCH="$(lipo -archs "$APP/Contents/MacOS/ClaudeSwitcher")"
+if [ "$BUILT_ARCH" != "$ARCH" ]; then
+    echo "✗ 可执行文件架构为 ${BUILT_ARCH}，与目标 $ARCH 不符，已停止打包" >&2
+    exit 1
+fi
 
 echo "==> 生成图标"
 ICONSET="$WORK/AppIcon.iconset"

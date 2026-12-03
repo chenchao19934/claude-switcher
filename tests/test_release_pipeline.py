@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -96,7 +97,8 @@ class ReleasePipelineTests(unittest.TestCase):
         self.assertEqual(set(build["needs"]), {"validate", "verify"})
         matrix = build["strategy"]["matrix"]["include"]
         self.assertEqual({item["arch"]: item["os"] for item in matrix},
-                         {"arm64": "macos-15", "x86_64": "macos-15-intel"})
+                         {"arm64": "macos-15-intel", "x86_64": "macos-15-intel"})
+        self.assertEqual(len(matrix), 2)
         self.assertFalse(build["strategy"]["fail-fast"])
         self.assertFalse(build.get("continue-on-error", False))
         self.assertIn("macos", jobs["publish"]["needs"])
@@ -129,20 +131,77 @@ class ReleasePipelineTests(unittest.TestCase):
             self.assertNotIn("ref", checkout.get("with", {}),
                              "Reusable checks must not override the calling release tag with a branch")
 
-    def test_checks_and_publication_leave_arm_runners_for_native_builds(self):
+    def test_release_never_waits_for_arm_hosted_runners(self):
+        # GitHub's macOS arm64 hosted runners can be out of capacity for hours; a release that
+        # needs one never starts. Every macOS job runs on the Intel runner and arm64 is
+        # cross-compiled there.
         self.assertEqual(self.checks_workflow["jobs"]["checks"]["runs-on"], "macos-15-intel")
         jobs = self.workflow["jobs"]
         self.assertEqual(jobs["publish"]["runs-on"], "macos-15-intel")
         self.assertEqual(jobs["macos"]["runs-on"], "${{ matrix.os }}")
-        native_runners = {item["arch"]: item["os"]
-                          for item in jobs["macos"]["strategy"]["matrix"]["include"]}
-        self.assertEqual(native_runners, {"arm64": "macos-15", "x86_64": "macos-15-intel"})
+        runners = {item["arch"]: item["os"] for item in jobs["macos"]["strategy"]["matrix"]["include"]}
+        self.assertEqual(runners, {"arm64": "macos-15-intel", "x86_64": "macos-15-intel"})
+        labels = [definition.get("runs-on") for workflow in (self.workflow, self.checks_workflow)
+                  for definition in workflow["jobs"].values() if "runs-on" in definition]
+        labels += list(runners.values())
+        for label in labels:
+            if isinstance(label, str) and label.startswith("macos"):
+                self.assertEqual(label, "macos-15-intel", "macOS jobs must not target arm64 hosted runners")
         package = next(step for step in jobs["macos"]["steps"]
                        if step["name"] == "Package macOS release assets")
         self.assertEqual(package["env"]["EXPECTED_ARCH"], "${{ matrix.arch }}")
-        self.assertIn('test "$(uname -m)" = "$EXPECTED_ARCH"', package["run"])
+        self.assertIn('PACKAGE_ARCH="$EXPECTED_ARCH" bash scripts/package-macos.sh "$VERSION"', package["run"])
+        self.assertNotIn("uname -m", package["run"], "The runner architecture no longer decides the package")
+        # The cross-compiled result is still checked against the matrix architecture, then
+        # replayed through the real update client as that architecture.
         self.assertIn('test "$(lipo -archs build/Claude切换器.app/Contents/MacOS/ClaudeSwitcher)" = "$EXPECTED_ARCH"',
                       package["run"])
+        self.assertIn('scripts/verify-macos-update.py "build/ClaudeSwitcher-${VERSION}-macos-${EXPECTED_ARCH}-update.zip"',
+                      package["run"])
+        installer_kit = next(step for step in jobs["macos"]["steps"] if step["name"] == "Upload installer kit once")
+        self.assertEqual(installer_kit["if"], "matrix.arch == 'arm64'")
+
+    def test_package_script_cross_compiles_only_supported_architectures(self):
+        script = (ROOT / "scripts/package-macos.sh").read_text(encoding="utf-8")
+        self.assertIn('ARCH="${PACKAGE_ARCH:-$HOST_ARCH}"', script)
+        self.assertIn('-target "$ARCH-apple-macos13.0"', script)
+        self.assertIn('BUILT_ARCH="$(lipo -archs "$APP/Contents/MacOS/ClaudeSwitcher")"', script)
+        self.assertLess(script.index('PACKAGE_ARCH 只支持'), script.index('rm -rf "$APP"'),
+                        "An unsupported architecture must be rejected before old artifacts are removed")
+        # macOS bash 3.2 in the C locale reads a multibyte character right after $NAME as part of
+        # the name, so the message dies with "unbound variable" instead of printing.
+        self.assertIsNone(re.search(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]", script),
+                          "Write ${NAME} when a non-ASCII character follows a variable")
+        # Run a copy from a temporary tree: even if the guard regressed, it could not touch build/.
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        shutil.copy2(ROOT / "scripts/package-macos.sh", scripts / "package-macos.sh")
+        for value in ("universal", "arm64e", "x86_64 arm64", "../arm64"):
+            with self.subTest(value=value):
+                result = subprocess.run(["/bin/bash", str(scripts / "package-macos.sh"), VERSION], cwd=self.root,
+                                        env=dict(os.environ, PACKAGE_ARCH=value), capture_output=True,
+                                        text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("PACKAGE_ARCH 只支持 arm64 或 x86_64", result.stderr)
+                self.assertEqual(list((self.root / "build").iterdir()), [])
+        other = "x86_64" if os.uname().machine == "arm64" else "arm64"
+        result = subprocess.run(["/bin/bash", str(scripts / "package-macos.sh"), VERSION], cwd=self.root,
+                                env=dict(os.environ, PACKAGE_ARCH=other, WIDGET_SIGN_IDENTITY="-",
+                                         WIDGET_APP_GROUP="group.example"),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("小组件只能按本机架构构建", result.stderr)
+        self.assertEqual(list((self.root / "build").iterdir()), [])
+
+    def test_artifact_verification_replays_the_client_as_the_package_architecture(self):
+        script = (ROOT / "scripts/verify-macos-update.py").read_text(encoding="utf-8")
+        self.assertIn('mock.patch.object(updater.os, "uname", return_value=target_host)', script)
+        self.assertIn("if updater.macho_architectures(binary) != {arch}:", script)
+        client = (ROOT / "core/desktop-update.py").read_text(encoding="utf-8")
+        # The client decides "this machine" through os.uname(); if it ever switches to another
+        # source, cross-architecture verification would silently stop simulating the target.
+        self.assertEqual(client.count("os.uname().machine"), 2)
+        self.assertNotIn("platform.machine", client)
 
     def test_tag_validator_accepts_only_three_numeric_semver_parts(self):
         for tag in ("v0.0.0", "v1.2.3", "v12.34.56"):

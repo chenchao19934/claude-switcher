@@ -41,8 +41,8 @@
 
 1. 确定尚未发布的三段语义版本，例如 `1.2.3`。仅 GUI 变化也应递增版本；已有版本不覆盖、不重新上传资产。
 2. 检查源码、文档和根目录 `SHA256SUMS` 已同步。获得当次明确授权后，才创建并推送 `v1.2.3` 标签；普通 main 提交推送授权不包含打标签和发布。
-3. 标签触发 GitHub Actions，也可在 Actions 对已有正式标签手动重跑；默认分支及同名版本分支不能发布。流程在同一标签上复用现有检查门，通用 macOS 检查使用 Intel runner，通过适用隔离／平台测试后，分别在 arm64 与 x86_64 原生 macOS runner 编译 App、校验版本和架构并生成更新包。
-4. 两个架构都成功后，在 Intel runner 汇总安装包及其他平台资产，生成统一的 `SHA256SUMS-release.txt`，一次性创建正式 Release。通用检查与汇总不占用 ARM runner，减少容量不足时的排队环节。已有 Release 不覆写；失败应先定位原因，不能跳过检查或校验。
+3. 标签触发 GitHub Actions，也可在 Actions 对已有正式标签手动重跑；默认分支及同名版本分支不能发布。流程在同一标签上复用现有检查门，通用 macOS 检查使用 Intel runner，通过适用隔离／平台测试后，两个架构都在 Intel runner 上构建：x86_64 本机编译，arm64 经 `PACKAGE_ARCH=arm64` 交叉编译；各自校验版本和可执行文件架构，并让真实更新客户端按目标架构验收更新包。
+4. 两个架构都成功后，在 Intel runner 汇总安装包及其他平台资产，生成统一的 `SHA256SUMS-release.txt`，一次性创建正式 Release。整个流程不使用 GitHub 的 macOS arm64 托管 runner：其容量不足时任务会一直排不到 runner，发布无法开始。交叉编译的 arm64 包未在 Apple 芯片 runner 上启动过，发布后仍需真机验收。已有 Release 不覆写；失败应先定位原因，不能跳过检查或校验。
 
 Fork 的 Actions 可能需要维护者先在 GitHub 仓库页面启用。该流程描述发布机制，不表示首个正式 Release 已创建、Actions 已启用或当前版本已完成真实安装态更新验收。打标签、发布 Release、运行安装器和部署维护者本机仍须当次明确授权。
 

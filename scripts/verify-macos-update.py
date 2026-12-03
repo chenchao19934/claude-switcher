@@ -2,11 +2,13 @@
 """Verify a CI-built update ZIP through the real client, without network/install."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
+from unittest import mock
 
 
 def main():
@@ -40,7 +42,13 @@ def main():
             else:
                 raise RuntimeError("产物验收禁止真实联网")
 
-    with tempfile.TemporaryDirectory(prefix="claude-release-verify-") as temporary:
+    # The release pipeline cross-compiles both architectures on one runner. Run the real client
+    # as if it were installed on the package's target architecture: asset selection and the
+    # Mach-O check below still execute the client's own code, only "this machine" is the target.
+    host = os.uname()
+    target_host = os.uname_result((host.sysname, host.nodename, host.release, host.version, arch))
+    with tempfile.TemporaryDirectory(prefix="claude-release-verify-") as temporary, \
+            mock.patch.object(updater.os, "uname", return_value=target_host):
         checked, package, entries = LocalPackageBackend().fetch(Path(temporary).resolve())
         if checked != version or set(entries) != updater.REQUIRED | {"daemons/" + name for name in updater.DAEMON_FILES}:
             raise SystemExit("版本或完整更新工件不匹配")

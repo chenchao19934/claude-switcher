@@ -53,8 +53,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Both architectures build on the Intel runner: arm64 is cross-compiled there, so a
+        # release no longer waits on GitHub's capacity-constrained macOS arm64 hosted runners.
         include:
-          - os: macos-15
+          - os: macos-15-intel
             arch: arm64
           - os: macos-15-intel
             arch: x86_64
@@ -72,9 +74,8 @@ jobs:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = "$EXPECTED_ARCH"
           bash -n scripts/package-macos.sh
-          bash scripts/package-macos.sh "$VERSION"
+          PACKAGE_ARCH="$EXPECTED_ARCH" bash scripts/package-macos.sh "$VERSION"
           PLIST="build/Claude切换器.app/Contents/Info.plist"
           test "$(plutil -extract CFBundleShortVersionString raw "$PLIST")" = "$VERSION"
           test "$(plutil -extract CFBundleVersion raw "$PLIST")" = "$VERSION"
