@@ -44,7 +44,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/core/desktop-update.py" "$APP/Contents/Resources/desktop-update.py"
 swiftc -O -parse-as-library -warnings-as-errors \
     -target "$ARCH-apple-macos13.0" \
-    "$ROOT/app/main.swift" \
+    "$ROOT/app/main.swift" "$ROOT/app/plugins/"*.swift \
     -o "$APP/Contents/MacOS/ClaudeSwitcher" \
     -framework SwiftUI -framework AppKit
 
@@ -60,7 +60,7 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 echo "==> 写入 Info.plist"
-APP_SOURCE_SHA=$(shasum -a 256 "$ROOT/app/main.swift" | awk '{print $1}')
+APP_SOURCE_SHA=$(cat "$ROOT/app/main.swift" "$ROOT/app/plugins/"*.swift | shasum -a 256 | awk '{print $1}')
 APP_ICON_SHA=$(shasum -a 256 "$ROOT/assets/icon-2048.png" | awk '{print $1}')
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -179,7 +179,7 @@ chmod +x "$KIT_ROOT/installer/安装.command" "$KIT_ROOT/installer/卸载.comman
 for ITEM in \
     README.md README.en.md AGENTS.md SECURITY.md LICENSE SHA256SUMS VERSION \
     core/claude-switch.sh core/stun-probe.py core/desktop-update.py daemons/claude-bodyguard.sh daemons/bodyguard-settings.py installer/安装.command \
-    app/main.swift assets/icon-2048.png docs/MACOS-UPDATES.md docs/screenshot.png docs/images/macos-background-polling.png; do
+    app/main.swift app/plugins/PluginHost.swift app/plugins/JiraPlugin.swift app/plugins/TinyPNGPlugin.swift app/plugins/OCRPlugin.swift app/plugins/JSONEditorPlugin.swift assets/icon-2048.png docs/MACOS-UPDATES.md docs/screenshot.png docs/images/macos-background-polling.png; do
     if [ ! -e "$KIT_ROOT/$ITEM" ]; then
         echo "✗ installer kit 缺少 $ITEM" >&2
         exit 1

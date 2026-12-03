@@ -215,6 +215,19 @@ git clone https://github.com/chenchao19934/claude-switcher.git
 
 Mac 开发环境、隔离界面启动与应用打包见 [macOS 开发指南](docs/MACOS-DEVELOPMENT.md)。快速开始：`bash scripts/dev-macos.sh doctor`，然后 `bash scripts/dev-macos.sh run`。
 
+### 插件（可选，默认停用）
+
+快捷面板支持 uTools 式的内置插件：启用后首页变为功能入口，「Claude 切换器」与各插件并列为图标，点击在同一面板内进入，`Esc` 返回。此时打开首页不再立即做 14 项检查，点进「Claude 切换器」才检查；后台每 10 秒的状态监测不变，启动 Claude 与切换账号仍各自重新完成严格安检。插件默认全部停用，停用时面板与原来完全一致（启动即检查）；插件接触不到核心脚本、账号存档与 14 项检查，进入之前不读凭据、不访问文件、不联网。
+
+目前有四个插件，在「检查设置 → 管理插件…」中启用，详见 [插件说明](docs/PLUGINS.md)：
+
+- **Jira 任务**：查看分配给你的任务与 Bug、按状态筛选、直接流转状态。使用 Atlassian 邮箱 + API Token 连接，Token 只保存在本机钥匙串。
+- **TinyPNG**：拖入图片或文件夹批量压缩 PNG / JPG / WebP，可复制结果或覆盖原图。迁移自同名 uTools 插件，但只使用 Tinify 官方 API（需自备免费 API Key），图片仅在你添加后上传到 `api.tinify.com`。
+- **OCR 文字识别**：识别图片中的文字，进入插件时自动识别剪贴板里的图片（如 `⌃⇧⌘4` 的截图）。使用系统自带的 Vision 框架在本机完成，图片不上传，不需要 Key，没有次数限制。
+- **JSON 编辑器**：格式化、校验（定位到出错的行列）、压缩、键排序、转义与按路径过滤；左侧保留历史，离开插件、面板收起或退出 App 时自动记录。全部在本机处理；历史以明文保存在 `~/Library/Application Support/claude-switcher/plugins/json/history.json`（仅本人可读写），可在侧边栏逐条删除或清空。
+
+不能直接安装 uTools 等第三方插件：它们依赖 Electron 与 Node.js，且等于运行外部代码。需要时按 `.claude/skills/switcher-plugin/` 的流程原生迁移。
+
 ## 多账号（A–D）
 
 除 A/B 外，还支持 C、D 两个账号槽位，最多同时保留四份互不干扰的登录态。
@@ -471,6 +484,7 @@ WEBRTC_POLICY=proxy ~/.local/bin/claude-switch.sh fix
 ```
 ├── app/
 │   ├── main.swift          # SwiftUI 快捷面板、菜单栏与自定义快捷键
+│   ├── plugins/            # 可选插件(默认停用): 插件框架 + Jira 任务 + TinyPNG + OCR + JSON 编辑器
 │   └── StatusWidget.swift  # WidgetKit 状态小组件（需团队签名）
 ├── core/
 │   ├── claude-switch.sh    # 核心逻辑:审计/切换/修复
@@ -494,6 +508,7 @@ WEBRTC_POLICY=proxy ~/.local/bin/claude-switch.sh fix
 
 - **改界面**：编辑 `app/main.swift`，运行 `bash scripts/dev-macos.sh run` 用假数据预览；`bash scripts/dev-macos.sh package 0.0.0-dev` 构建分发包，详见 [Mac 开发指南](docs/MACOS-DEVELOPMENT.md)
 - **加检查项**：`core/claude-switch.sh` 的 `checkdetail()` + UI 的 `keyMap` 各加一行
+- **加插件**：在 `app/plugins/` 新建 Swift 文件实现 `SwitcherPlugin` 并在 `PluginHost.live()` 登记；`bash scripts/dev-macos.sh run --plugins` 用假数据预览，边界见 [插件说明](docs/PLUGINS.md)，迁移与开发的完整流程见 `.claude/skills/switcher-plugin/SKILL.md`
 - **改防护策略**：`daemons/` 里的模板即全部守护逻辑
 
 欢迎 Fork / PR。Issue 区接受场景补充——你遇到的每一个真实泄漏场景，都可能成为下一个检查项。

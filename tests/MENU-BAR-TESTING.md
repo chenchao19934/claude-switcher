@@ -23,7 +23,7 @@ mkdir -p _trash/menu-bar-demo
 swiftc -O -parse-as-library -D CLAUDE_SWITCHER_TESTS \
   -target "$(uname -m)-apple-macos13.0" \
   -module-cache-path _trash/menu-bar-demo/module-cache \
-  app/main.swift tests/MenuBarFixture.swift \
+  app/main.swift app/plugins/*.swift tests/PluginFixtures.swift tests/MenuBarFixture.swift \
   -o _trash/menu-bar-demo/MenuBarFixture \
   -framework SwiftUI -framework AppKit
 
@@ -63,6 +63,7 @@ _trash/menu-bar-demo/MenuBarFixture "$PWD/_trash/menu-bar-demo/fake-core.sh"
 10. 通知中心 Widget 的正式签名、共享容器、系统注册及点击验收按 [MACOS-WIDGET.md](../docs/MACOS-WIDGET.md) 单独执行；编译和模型回归不能替代该项。
 11. 用假核心模拟 TUN 或内核掉线：面板隐藏时菜单栏也应自动显示失败，再次呼出时详情一致；模拟恢复后必须重新完整审计，审计失败不能显示通过。模拟监测超时、无效输出、操作繁忙与唤醒补查，确认没有重叠采样或旧结果覆盖新操作。测试不得关闭真实 TUN 或启动真实 Claude。
 12. 在「版本更新」检查模拟版本，确认后端只收到 `check`；取消确认不得触发准备更新。确认模拟更新后应显示演示提示，面板恢复可操作；用模型测试覆盖准备失败、错误协议、重启握手和保镖应用互斥。真实已安装 App 的更新与回滚只能在用户明确授权后验收。
+13. 加 `--plugins` 启动（`bash scripts/dev-macos.sh run --plugins`）：首页应为功能图标，「Claude 切换器」与插件并列；启动和呼出面板时假核心只收到 `status`，不收到 `check`；点进「Claude 切换器」才检查，60 秒内再次进入不重复检查；菜单栏「重新检查」直接检查并打开该页面；模拟监测失败时该图标出现红色「!」。不加 `--plugins` 时首页与启动检查保持原样。
 
 App 的轻量采样目标周期固定为 10 秒，不受保镖的 2–10 秒配置影响；它不定时执行完整网络审计。小组件只请求系统刷新，不以菜单栏更新速度作为 WidgetKit 的实时保证。
 

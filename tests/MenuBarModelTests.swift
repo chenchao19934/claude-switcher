@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Carbon
+import SwiftUI
 
 private let auditKeys = ["代理内核", "TUN网卡", "出口IP", "IP一致", "时区", "地区", "IPv6", "DNS", "WebRTC", "保镖", "规则置顶", "客户端语言", "ASN属性", "生态可达性"]
 private let updateToken = "00000000-0000-4000-8000-000000000001"
@@ -62,6 +63,26 @@ private final class GuardBackendFixture {
             return writeResult ?? BodyguardCommandResult(output: guardStatusJSON(interval), succeeded: true)
         })
     }
+}
+
+/// 只用于让首页进入「插件入口」形态的空插件。
+private final class StubPlugin: SwitcherPlugin {
+    let id = "stub"
+    let title = "演示插件"
+    let summary = "测试插件"
+    let icon = "puzzlepiece.extension"
+    let keywords = "stub"
+    let searchPlaceholder = "搜索"
+    var onChange: (() -> Void)?
+
+    func activate(query: String) {}
+    func makeView(query: Binding<String>) -> AnyView { AnyView(EmptyView()) }
+}
+
+private func launcherHost() -> PluginHost {
+    let host = PluginHost(plugins: [StubPlugin()], defaults: nil)
+    host.setEnabled("stub", true)
+    return host
 }
 
 private final class Fixture {
@@ -1236,6 +1257,103 @@ struct MenuBarModelTests {
                 try expect(delegate.applicationShouldTerminate(app) == .terminateCancel, "系统退出也必须保护修复操作")
                 try f.idle(vm)
                 try expect(delegate.applicationShouldTerminate(app) == .terminateNow, "修复结束应该解除退出保护")
+            case "deferred_start":
+                let vm = f.vm()
+                vm.start(audit: false); vm.start()
+                try f.idle(vm)
+                try expect(f.calls == ["status"], "延后检查的启动只读取本机账号状态")
+                try expect(vm.phase == .idle && vm.current == "A" && vm.rows.allSatisfy { $0.state == .pending }, "尚未检查时不得显示任何检查结果")
+                let snapshot = WidgetStatusSnapshot.capture(vm, checkedAt: 0)
+                try expect(snapshot.status == "unknown" && snapshot.menuSummary == "待检查" && snapshot.currentAccount == "A", "未检查时菜单栏与小组件应显示待检查")
+                vm.auditIfIdle()
+                try f.idle(vm)
+                try expect(f.calls == ["status", "checkdetail", "get-client", "status"] && vm.phase == .ready, "进入切换器时应补做完整检查")
+                vm.auditIfStale(); vm.auditIfIdle()
+                try f.idle(vm)
+                try expect(f.calls.count == 4, "刚检查过时再次进入不重复检查")
+                vm.auditIfStale(maxAge: 0)
+                try f.idle(vm)
+                try expect(f.calls.filter { $0 == "checkdetail" }.count == 2, "结果过期后再次进入应重新检查")
+            case "deferred_audit_queued":
+                let vm = f.vm()
+                vm.start(audit: false)
+                try expect(vm.isBusy, "启动时应正在读取本机账号状态")
+                vm.auditIfStale(); vm.auditIfStale()
+                try spin { f.calls.count == 4 && !vm.isBusy }
+                try expect(f.calls == ["status", "checkdetail", "get-client", "status"] && vm.phase == .ready, "状态读取期间进入切换器，读完后应补上且只补一次检查")
+                try f.write("check-delay", "0.2")
+                vm.refresh()
+                vm.auditIfStale(maxAge: 0)
+                try f.idle(vm)
+                pump(0.1)
+                try expect(f.calls.filter { $0 == "checkdetail" }.count == 2 && !vm.isBusy, "检查进行中再次进入不得排队重复检查")
+                let cold = f.vm()
+                cold.auditIfStale(); cold.auditIfIdle(); cold.refreshAccountStatus()
+                pump(0.1)
+                try expect(f.calls.count == 7 && !cold.isBusy, "未启动的模型不得执行任何核心命令")
+            case "deferred_monitor":
+                let vm = f.vm()
+                vm.start(audit: false); try f.idle(vm)
+                try f.poll(vm); try f.poll(vm)
+                try expect(f.calls.filter { $0 == "monitor-status" }.count == 2 && !f.calls.contains("checkdetail"), "未检查时后台采样照常进行，且不触发完整检查")
+                try expect(vm.phase == .idle, "健康采样不得把未检查显示成通过")
+                try f.write("monitor", "monitor-version=1\n代理内核=ok\nTUN网卡=fail\n")
+                try f.poll(vm)
+                try expect(vm.phase == .failed && vm.rows.first { $0.name == "TUN 网卡" }?.state == .fail, "未检查时后台发现 TUN 离线也必须立即显示失败")
+                try expect(WidgetStatusSnapshot.capture(vm, checkedAt: 0).menuSummary == "未通过", "菜单栏摘要必须与后台失败一致")
+                try f.write("monitor", "monitor-version=1\n代理内核=ok\nTUN网卡=ok\n")
+                try f.poll(vm)
+                try expect(vm.phase == .ready && f.calls.filter { $0 == "checkdetail" }.count == 1, "恢复后应自动完成一次完整检查")
+            case "launcher_startup":
+                let vm = f.vm()
+                let delegate = AppDelegate(vm: vm, plugins: launcherHost())
+                delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+                try f.idle(vm)
+                pump(0.3)
+                try f.idle(vm)
+                try expect(f.calls == ["status"], "首页为插件入口时启动不做 14 项检查，只读取本机账号状态")
+                try expect(vm.phase == .idle && delegate.mainWindow?.isVisible == true, "面板应显示且状态为待检查")
+                try spin { delegate.statusItem?.button?.title.contains("待检查") == true }
+                vm.showSwitcherRequest = true
+                try spin { f.calls.contains("checkdetail") }
+                try f.idle(vm)
+                try expect(f.calls == ["status", "checkdetail", "get-client", "status"] && vm.phase == .ready && !vm.showSwitcherRequest, "进入「Claude 切换器」时才做完整检查")
+                pump(0.2)
+                delegate.handleEscape()
+                pump(0.2)
+                try expect(delegate.mainWindow?.isVisible == true, "在切换器页面按 Esc 应先回到首页")
+                delegate.handleEscape()
+                try expect(delegate.mainWindow?.isVisible == false, "回到首页后 Esc 收起面板")
+                try expect(f.calls.count == 4, "返回与收起不得触发额外检查")
+            case "launcher_classic_unchanged":
+                let vm = f.vm()
+                let delegate = AppDelegate(vm: vm)
+                delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+                try f.idle(vm)
+                try expect(f.calls == ["checkdetail", "get-client", "status"] && vm.phase == .ready, "没有启用插件时启动检查与原来一致")
+                vm.showSwitcherRequest = true
+                pump(0.3)
+                try f.idle(vm)
+                try expect(f.calls.count == 3 && !vm.showSwitcherRequest, "没有插件时不存在单独的切换器页面，也不触发额外检查")
+                delegate.handleEscape()
+                try expect(delegate.mainWindow?.isVisible == false, "没有插件时 Esc 直接收起面板")
+            case "launcher_search":
+                let vm = f.vm()
+                let host = launcherHost()
+                let view = QuickPanelView(vm: vm, onDismiss: {}, plugins: host)
+                vm.start(audit: false); try f.idle(vm)
+                view.performSearchResult(for: "stub")
+                pump(0.1)
+                try expect(host.activeID == "stub" && f.calls == ["status"] && vm.phase == .idle, "进入插件不得触发环境检查")
+                host.close()
+                view.performSearchResult(for: "切换器")
+                try spin { f.calls.contains("checkdetail") }
+                try f.idle(vm)
+                try expect(vm.phase == .ready && f.calls.filter { $0 == "checkdetail" }.count == 1, "搜索「切换器」回车应进入切换器并开始检查")
+                let plain = QuickPanelView(vm: vm, onDismiss: {})
+                plain.performSearchResult(for: "切换器")
+                pump(0.1)
+                try expect(f.calls.filter { $0 == "checkdetail" }.count == 1 && !vm.isBusy, "没有插件时不提供「Claude 切换器」入口")
             default:
                 throw TestFailure(description: "未知测试场景：\(name)")
             }

@@ -124,13 +124,15 @@ struct StatusWidgetProvider: TimelineProvider {
     }
 }
 
+// 与 app/main.swift 的 ClaudeTheme 保持一致：中性灰底、单一强调色，状态色只表达检查结果。
 private enum StatusWidgetPalette {
-    static let ink = Color(red: 0.18, green: 0.16, blue: 0.15)
-    static let muted = Color(red: 0.47, green: 0.44, blue: 0.40)
-    static let accent = Color(red: 0.77, green: 0.38, blue: 0.27)
-    static let green = Color(red: 0.18, green: 0.49, blue: 0.32)
-    static let amber = Color(red: 0.72, green: 0.43, blue: 0.09)
-    static let background = Color(red: 0.98, green: 0.97, blue: 0.94)
+    static let ink = Color(red: 0.149, green: 0.149, blue: 0.149)
+    static let muted = Color(red: 0.431, green: 0.431, blue: 0.431)
+    static let accent = Color(red: 0.247, green: 0.318, blue: 0.710)
+    static let green = Color(red: 0.180, green: 0.490, blue: 0.322)
+    static let amber = Color(red: 0.722, green: 0.431, blue: 0.094)
+    static let red = Color(red: 0.820, green: 0.247, blue: 0.247)
+    static let background = Color(red: 0.957, green: 0.957, blue: 0.957)
 }
 
 struct StatusWidgetView: View {
@@ -140,7 +142,7 @@ struct StatusWidgetView: View {
     private var resultColor: Color {
         switch entry.resultTone {
         case .muted: return StatusWidgetPalette.muted
-        case .failure: return StatusWidgetPalette.accent
+        case .failure: return StatusWidgetPalette.red
         case .warning: return StatusWidgetPalette.amber
         case .success: return StatusWidgetPalette.green
         }
@@ -196,7 +198,7 @@ struct StatusWidgetView: View {
         LazyVGrid(columns: [GridItem(.fixed(48)), GridItem(.fixed(48))], spacing: 10) {
             metric("通过", value: entry.snapshot?.passed, color: StatusWidgetPalette.green)
             metric("警告", value: entry.snapshot?.warning, color: StatusWidgetPalette.amber)
-            metric("失败", value: entry.snapshot?.failed, color: StatusWidgetPalette.accent)
+            metric("失败", value: entry.snapshot?.failed, color: StatusWidgetPalette.red)
             metric("跳过", value: entry.snapshot?.skipped, color: StatusWidgetPalette.muted)
         }
         .frame(width: 106)

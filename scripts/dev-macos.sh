@@ -13,7 +13,9 @@ usage() {
 用法：bash scripts/dev-macos.sh <命令>
   doctor             检查 macOS 开发工具（不联网）
   build              编译隔离 UI 演示到 build/dev/MenuBarFixture
-  run [--dark] [--hotkey]  重新编译并启动隔离 UI（--hotkey 注册本次进程快捷键）
+  run [--dark] [--hotkey] [--plugins]
+                     重新编译并启动隔离 UI（--hotkey 注册本次进程快捷键；
+                     --plugins 启用带假数据的插件，不访问钥匙串、不联网）
   test               运行仓库现有隔离回归
   widget             仅编译原生通知中心小组件（不安装）
   package [版本号]   构建正式 App、ZIP、DMG 和安装包到 build/
@@ -44,7 +46,8 @@ build_demo() {
         -D CLAUDE_SWITCHER_TESTS \
         -target "$(uname -m)-apple-macos13.0" \
         -module-cache-path "$BUILD/module-cache" \
-        "$ROOT/app/main.swift" "$ROOT/tests/MenuBarFixture.swift" \
+        "$ROOT/app/main.swift" "$ROOT/app/plugins/"*.swift \
+        "$ROOT/tests/PluginFixtures.swift" "$ROOT/tests/MenuBarFixture.swift" \
         -o "$BINARY" -framework SwiftUI -framework AppKit
     mkdir -p "$APP/Contents/MacOS"
     cp "$BINARY" "$APP/Contents/MacOS/MenuBarFixture"
@@ -89,7 +92,7 @@ case "$COMMAND" in
         ;;
     run)
         for option in "$@"; do
-            case "$option" in --dark|--hotkey) ;; *) usage >&2; exit 2 ;; esac
+            case "$option" in --dark|--hotkey|--plugins) ;; *) usage >&2; exit 2 ;; esac
         done
         build_demo
         echo "正在启动隔离演示，所有检查均为假数据；从盾牌菜单退出后可重新构建。"

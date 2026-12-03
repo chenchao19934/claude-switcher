@@ -52,7 +52,7 @@ jobs:
         run: |
           swiftc -O -parse-as-library -warnings-as-errors \
             -target "$(uname -m)-apple-macos13.0" \
-            app/main.swift -o /tmp/ClaudeSwitcher \
+            app/main.swift app/plugins/*.swift -o /tmp/ClaudeSwitcher \
             -framework SwiftUI -framework AppKit
 
       - name: Verify checksums

@@ -7,6 +7,11 @@ shasum -a 256 \
     core/stun-probe.py \
     core/desktop-update.py \
     app/main.swift \
+    app/plugins/PluginHost.swift \
+    app/plugins/JiraPlugin.swift \
+    app/plugins/TinyPNGPlugin.swift \
+    app/plugins/OCRPlugin.swift \
+    app/plugins/JSONEditorPlugin.swift \
     assets/icon-2048.png \
     daemons/claude-bodyguard.sh \
     daemons/bodyguard-settings.py \

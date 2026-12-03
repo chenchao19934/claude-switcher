@@ -18,7 +18,8 @@ struct CheckRow: Identifiable {
     var detail: String = ""
 }
 
-enum Phase { case checking, ready, failed, switching, done, fixing }
+/// idle：本次运行尚未做过 14 项检查（首页为插件入口时，启动不自动检查）。
+enum Phase { case checking, ready, failed, switching, done, fixing, idle }
 
 struct CoreResult {
     let output: String
@@ -103,6 +104,8 @@ final class VM: ObservableObject {
     @Published var settingsMessage = ""
     @Published private(set) var settingsBusy = false
     @Published var showSettingsSheet = false
+    /// 菜单「重新检查」等入口请求在面板中显示「Claude 切换器」页面。
+    @Published var showSwitcherRequest = false
 
     static let optionalChecks: [(key: String, label: String)] = [
         ("IP一致", "IP 与上次一致"),
@@ -132,6 +135,10 @@ final class VM: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private(set) var monitorInFlight = false
     private var monitorNeedsAudit = false
+    /// 最近一次 14 项检查完成的时间；nil 表示本次运行尚未完成过检查。
+    private var lastAudit: Date?
+    private var readingStatus = false
+    private var queuedAuditAge: TimeInterval?
     private var operationGeneration: UInt = 0
     private var started = false
     private var switchRequested = false
@@ -165,10 +172,19 @@ final class VM: ObservableObject {
             && (!installingUpdate || updateRestartRequested)
     }
 
-    func start() {
+    /// audit 为 false 时启动不做 14 项检查（首页为插件入口时使用），只读取本机账号状态；
+    /// 进入「Claude 切换器」时由 auditIfStale 补做。后台监测与唤醒采样不受影响。
+    func start(audit: Bool = true) {
         guard !started else { return }
         started = true
-        refresh()
+        if audit {
+            refresh()
+        } else if coreAvailable() {
+            phase = .idle
+            refreshAccountStatus()
+        } else {
+            markCoreMissing()
+        }
         if let interval = monitorInterval, interval > 0 {
             let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
                 self?.pollEnvironment()
@@ -324,10 +340,34 @@ final class VM: ObservableObject {
         // 菜单展开时只读取本地账号状态，不触发网络审计；启动审计优先。
         guard started, !isBusy else { return }
         isBusy = true
+        readingStatus = true
         run(["status"], timeout: checkTimeout) { result in
             self.updateStatus(result)
+            self.readingStatus = false
             self.isBusy = false
+            if let maxAge = self.queuedAuditAge {
+                self.queuedAuditAge = nil
+                self.auditIfStale(maxAge: maxAge)
+            }
         }
+    }
+
+    /// 用户进入「Claude 切换器」时调用：本次运行尚未完成检查、后台监测要求复查，
+    /// 或上次检查早于 maxAge 秒时重新检查。切换账号仍会各自重新审计，不依赖这里的结果。
+    func auditIfStale(maxAge: TimeInterval = 60) {
+        guard started else { return }
+        if isBusy {
+            // 呼出面板时的本机账号状态读取很短，读完后补上这次检查；其他前台操作自带检查，不重复。
+            if readingStatus { queuedAuditAge = maxAge }
+            return
+        }
+        if let last = lastAudit, !monitorNeedsAudit, Date().timeIntervalSince(last) < maxAge { return }
+        refresh()
+    }
+
+    /// 本次运行尚未做过检查时补做一次（首页由插件入口变回切换器时使用）。
+    func auditIfIdle() {
+        if phase == .idle { auditIfStale() }
     }
 
     private func checkEnvironment(done: @escaping (Bool) -> Void) {
@@ -397,6 +437,7 @@ final class VM: ObservableObject {
                         self.lastCheckSummary = "失败"
                     }
                     self.phase = passed && statusOK ? .ready : .failed
+                    self.lastAudit = Date()
                     done(passed && statusOK)
                 }
             }
@@ -796,55 +837,47 @@ final class VM: ObservableObject {
     }
 }
 
-// MARK: - Claude 风格外观
+// MARK: - 外观
+//
+// 对齐 uTools 的观感：中性灰底、扁平无渐变、单一强调色。
+// 强调色只用于「当前选中」与主要按钮；图标与文字一律用中性色，状态色只表达检查结果。
 
 enum ClaudeTheme {
-    // 纸感暖色基底 (Warm Parchment / Alabaster)
-    static let bgTop = Color(red: 0.984, green: 0.976, blue: 0.961)         // #FAF9F5
-    static let bgBottom = Color(red: 0.957, green: 0.945, blue: 0.925)      // #F4F1EC
+    // 中性灰基底
+    static let background = Color(red: 0.957, green: 0.957, blue: 0.957)   // #F4F4F4
     static let card = Color.white                                           // #FFFFFF
-    static let cardBorder = Color(red: 0.898, green: 0.882, blue: 0.855)   // #E5E1DA
-    static let divider = Color(red: 0.941, green: 0.929, blue: 0.910)      // #F0ECE8
-    static let iconWell = Color(red: 0.965, green: 0.953, blue: 0.937)     // #F6F3EF
+    static let cardBorder = Color(red: 0.890, green: 0.890, blue: 0.890)   // #E3E3E3
+    static let divider = Color(red: 0.922, green: 0.922, blue: 0.922)      // #EBEBEB
+    static let iconWell = Color(red: 0.914, green: 0.914, blue: 0.914)     // #E9E9E9
+    /// 悬停与选中的底色。
+    static let highlight = Color(red: 0.851, green: 0.851, blue: 0.851)    // #D9D9D9
 
-    // 字体色阶 (Editorial Ink & Warm Stone)
-    static let ink = Color(red: 0.165, green: 0.153, blue: 0.141)          // #2A2724
-    static let muted = Color(red: 0.455, green: 0.435, blue: 0.412)        // #746F69
+    // 字体色阶
+    static let ink = Color(red: 0.149, green: 0.149, blue: 0.149)          // #262626
+    static let muted = Color(red: 0.431, green: 0.431, blue: 0.431)        // #6E6E6E
 
-    // Claude 标志性陶土橙 (Anthropic Claude Terracotta)
-    static let terracotta = Color(red: 0.847, green: 0.447, blue: 0.329)   // #D87254
-    static let terracottaDeep = Color(red: 0.761, green: 0.369, blue: 0.259) // #C25E42
-    static let terracottaTint = Color(red: 0.847, green: 0.447, blue: 0.329).opacity(0.09)
+    // 强调色
+    static let accent = Color(red: 0.247, green: 0.318, blue: 0.710)       // #3F51B5
+    static let accentDeep = Color(red: 0.188, green: 0.247, blue: 0.624)   // #303F9F
+    static let accentTint = Color(red: 0.247, green: 0.318, blue: 0.710).opacity(0.09)
 
-    // 自然柔和状态色
-    static let success = Color(red: 0.180, green: 0.490, blue: 0.322)       // #2E7D52 (Sage Green)
+    // 状态色
+    static let success = Color(red: 0.180, green: 0.490, blue: 0.322)       // #2E7D52
 
-    static let warning = Color(red: 0.722, green: 0.431, blue: 0.094)       // #B86E18 (Warm Amber)
+    static let warning = Color(red: 0.722, green: 0.431, blue: 0.094)       // #B86E18
     static let warningBorder = Color(red: 0.961, green: 0.863, blue: 0.718) // #F5DCB7
 
-    static let error = Color(red: 0.761, green: 0.282, blue: 0.212)         // #C24836 (Claude Terracotta Red)
+    static let error = Color(red: 0.820, green: 0.247, blue: 0.247)         // #D13F3F
 }
 
-// MARK: - Claude 优雅背景
+// MARK: - 窗口背景
 
 struct ClaudeBackground: View {
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [ClaudeTheme.bgTop, ClaudeTheme.bgBottom],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            RadialGradient(
-                colors: [ClaudeTheme.terracotta.opacity(0.04), Color.clear],
-                center: .top,
-                startRadius: 0,
-                endRadius: 400
-            )
-        }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+        ClaudeTheme.background
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -876,6 +909,50 @@ struct ClaudeIconButton: View {
         .accessibilityLabel(help)
         .help(help)
         .onHover { isHovered = $0 }
+    }
+}
+
+/// 快捷面板首页的图标：常用操作与插件共用。悬停时整块变灰。
+struct PanelTile: View {
+    let title: String
+    let icon: String
+    var badge: String? = nil
+    var badgeColor: Color = ClaudeTheme.accent
+    let action: () -> Void
+
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .regular))
+                    .foregroundColor(ClaudeTheme.ink)
+                    .frame(width: 42, height: 42)
+                    .background(ClaudeTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
+                    .overlay(alignment: .topTrailing) {
+                        if let badge = badge {
+                            Text(badge)
+                                .font(.system(size: 9, weight: .semibold)).monospacedDigit()
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .background(badgeColor)
+                                .clipShape(Capsule())
+                                .offset(x: 7, y: -5)
+                        }
+                    }
+                Text(title).font(.system(size: 11)).foregroundColor(ClaudeTheme.ink).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 9)
+            .background(isHovered && isEnabled ? ClaudeTheme.highlight : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(badge.map { "\(title)，\($0)" } ?? title)
     }
 }
 
@@ -925,22 +1002,11 @@ struct ContentView: View {
 
     var header: some View {
         HStack(spacing: 11) {
-            // Claude 风格陶土盾牌徽标
+            // 盾牌徽标
             ZStack {
                 RoundedRectangle(cornerRadius: 10)
-                    .fill(
-                        LinearGradient(
-                            colors: [ClaudeTheme.terracotta, ClaudeTheme.terracottaDeep],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(ClaudeTheme.accent)
                     .frame(width: 40, height: 40)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(Color.white.opacity(0.22), lineWidth: 1)
-                    )
-                    .shadow(color: ClaudeTheme.terracotta.opacity(0.24), radius: 3.5, x: 0, y: 1.5)
 
                 Image(systemName: "shield.lefthalf.filled")
                     .font(.system(size: 19, weight: .medium))
@@ -949,7 +1015,7 @@ struct ContentView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Claude 账号切换器")
-                    .font(.system(size: 16, weight: .bold, design: .serif))
+                    .font(.system(size: 16, weight: .bold))
                     .foregroundColor(ClaudeTheme.ink)
                 Text("安全检查 · 切换 · 启动")
                     .font(.system(size: 11, weight: .regular))
@@ -989,11 +1055,12 @@ struct ContentView: View {
     var statusPill: some View {
         let (txt, color): (String, Color) = {
             switch vm.phase {
-            case .checking: return ("检查中", ClaudeTheme.terracottaDeep)
+            case .idle: return ("待检查", ClaudeTheme.muted)
+            case .checking: return ("检查中", ClaudeTheme.accentDeep)
             case .ready: return ("环境安全", ClaudeTheme.success)
             case .failed: return ("检查未过", ClaudeTheme.error)
-            case .switching: return ("切换中", ClaudeTheme.terracottaDeep)
-            case .fixing: return ("修复中", ClaudeTheme.terracottaDeep)
+            case .switching: return ("切换中", ClaudeTheme.accentDeep)
+            case .fixing: return ("修复中", ClaudeTheme.accentDeep)
             case .done: return ("完成", ClaudeTheme.success)
             }
         }()
@@ -1130,7 +1197,7 @@ struct ContentView: View {
                     Text("当前账号").font(.caption).foregroundColor(ClaudeTheme.muted)
                     Text(vm.current).font(.caption.bold())
                         .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(ClaudeTheme.terracottaTint).foregroundColor(ClaudeTheme.terracottaDeep)
+                        .background(ClaudeTheme.accentTint).foregroundColor(ClaudeTheme.accentDeep)
                         .clipShape(Capsule())
                     Spacer()
                 }
@@ -1167,13 +1234,9 @@ struct ContentView: View {
                 Text(subtitle).font(.caption2).foregroundColor(vm.current == t ? .white.opacity(0.9) : ClaudeTheme.muted)
             }
             .frame(maxWidth: .infinity).padding(.vertical, 14)
-            .background(
-                vm.current == t
-                ? LinearGradient(colors: [ClaudeTheme.terracotta, ClaudeTheme.terracottaDeep], startPoint: .top, endPoint: .bottom)
-                : LinearGradient(colors: [ClaudeTheme.iconWell, ClaudeTheme.iconWell], startPoint: .top, endPoint: .bottom)
-            )
+            .background(vm.current == t ? ClaudeTheme.accent : ClaudeTheme.iconWell)
             .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(vm.current == t ? ClaudeTheme.terracotta : ClaudeTheme.cardBorder, lineWidth: 1.2))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(vm.current == t ? ClaudeTheme.accent : ClaudeTheme.cardBorder, lineWidth: 1.2))
         }
         .buttonStyle(.plain)
         .disabled(vm.isBusy)
@@ -1188,7 +1251,7 @@ struct ContentView: View {
                     Label("打开下载页", systemImage: "arrow.down.circle")
                         .font(.callout.bold())
                         .padding(.horizontal, 18).padding(.vertical, 8)
-                        .background(LinearGradient(colors: [ClaudeTheme.terracotta, ClaudeTheme.terracottaDeep], startPoint: .leading, endPoint: .trailing))
+                        .background(ClaudeTheme.accent)
                         .foregroundColor(.white)
                         .clipShape(Capsule())
                 }
@@ -1232,7 +1295,7 @@ struct ContentView: View {
                         Label("一键修复", systemImage: "wand.and.stars")
                             .font(.callout.bold())
                             .padding(.horizontal, 18).padding(.vertical, 8)
-                            .background(LinearGradient(colors: [ClaudeTheme.terracotta, ClaudeTheme.terracottaDeep], startPoint: .leading, endPoint: .trailing))
+                            .background(ClaudeTheme.accent)
                             .foregroundColor(.white)
                             .clipShape(Capsule())
                     }
@@ -1357,7 +1420,7 @@ struct CheckSettingsView: View {
                     Spacer()
                     if vm.settingsBusy { ProgressView().scaleEffect(0.65) }
                     Button("保存并重新检查") { vm.saveCheckConfig() }
-                        .buttonStyle(.borderedProminent).tint(ClaudeTheme.terracottaDeep)
+                        .buttonStyle(.borderedProminent).tint(ClaudeTheme.accent)
                         .disabled(vm.settingsBusy || vm.isBusy)
                 }
             }
@@ -1380,7 +1443,7 @@ struct FingerprintView: View {
             HStack {
                 Text("设备指纹体检").font(.headline).foregroundColor(ClaudeTheme.ink)
                 Spacer()
-                Button("关闭") { dismiss() }.buttonStyle(.borderedProminent).tint(ClaudeTheme.terracottaDeep)
+                Button("关闭") { dismiss() }.buttonStyle(.borderedProminent).tint(ClaudeTheme.accent)
             }
             Text("字体地区特征 + GPU/虚拟机特征；Canvas/WebGL 请用 Web 检测页")
                 .font(.caption).foregroundColor(ClaudeTheme.muted)
@@ -1395,7 +1458,7 @@ struct FingerprintView: View {
         .padding(20)
         .frame(width: 520, height: 420)
         .preferredColorScheme(.light)
-        .background(ClaudeTheme.bgTop)
+        .background(ClaudeTheme.background)
     }
 }
 
@@ -1432,7 +1495,7 @@ struct UpdateControls: View {
                     .disabled(vm.checkingUpdate || vm.isBusy || vm.settingsBusy)
                 Button(vm.installingUpdate ? "正在更新…" : (vm.updateAvailable ? "更新并重启" : "校验并修复组件")) { vm.requestInstallUpdate() }
                     .buttonStyle(.borderedProminent)
-                    .tint(ClaudeTheme.terracottaDeep)
+                    .tint(ClaudeTheme.accent)
                     .disabled(!vm.canInstallUpdate)
                 if vm.checkingUpdate || vm.installingUpdate { ProgressView().controlSize(.small) }
             }
@@ -1530,7 +1593,7 @@ struct AIPromptSheet: View {
                         Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
                             .font(.callout.bold())
                             .padding(.horizontal, 18).padding(.vertical, 7)
-                            .background(LinearGradient(colors: [ClaudeTheme.terracotta, ClaudeTheme.terracottaDeep], startPoint: .leading, endPoint: .trailing))
+                            .background(ClaudeTheme.accent)
                             .foregroundColor(.white)
                             .clipShape(Capsule())
                     }
@@ -1594,7 +1657,7 @@ struct NoticeView: View {
 
                         ForEach(Array(sections.enumerated()), id: \.offset) { idx, s in
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("\(idx + 1). \(s.0)").font(.callout.bold()).foregroundColor(ClaudeTheme.terracottaDeep)
+                                Text("\(idx + 1). \(s.0)").font(.callout.bold()).foregroundColor(ClaudeTheme.accentDeep)
                                 Text(s.1).font(.caption).foregroundColor(ClaudeTheme.muted).lineSpacing(3)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1622,6 +1685,8 @@ struct NoticeView: View {
 
 private enum QuickPanelPage: String {
     case home = "快捷面板"
+    /// 首页为插件入口时，原首页的检查、账号与常用操作收在这一页。
+    case switcher = "Claude 切换器"
     case checks = "环境检查"
     case settings = "检查设置"
     case fingerprint = "设备体检"
@@ -1629,6 +1694,8 @@ private enum QuickPanelPage: String {
     case update = "版本更新"
     case ai = "AI 配置"
     case about = "安全防护"
+    case plugin = "插件"
+    case plugins = "插件管理"
 }
 
 private enum QuickPanelAction: String, CaseIterable {
@@ -1671,22 +1738,30 @@ private enum QuickPanelAction: String, CaseIterable {
 struct QuickPanelView: View {
     @ObservedObject var vm: VM
     @ObservedObject var guardSettings: BodyguardSettings
+    @ObservedObject var plugins: PluginHost
     let onDismiss: () -> Void
     let shortcutSettings: AnyView
     @State private var page = QuickPanelPage.home
+    /// 子页面返回时回到的页面：首页，或「Claude 切换器」。
+    @State private var root = QuickPanelPage.home
     @State private var query = ""
     @State private var copied = false
     @FocusState private var searchFocused: Bool
+    @FocusState private var pluginSearchFocused: Bool
 
     init(vm: VM, onDismiss: @escaping () -> Void, shortcutSettings: AnyView = AnyView(EmptyView()),
-         guardSettings: BodyguardSettings = .unavailable()) {
+         guardSettings: BodyguardSettings = .unavailable(), plugins: PluginHost = .none()) {
         self.vm = vm
         self.guardSettings = guardSettings
+        self.plugins = plugins
         self.onDismiss = onDismiss
         self.shortcutSettings = shortcutSettings
     }
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// 启用了任一插件时，首页是插件入口，「Claude 切换器」与插件并列为一个图标；
+    /// 没有启用插件时首页就是切换器本身，与接入插件框架前一致。
+    private var launcher: Bool { !plugins.enabled.isEmpty }
     private var matchingAccounts: [String] { accountsMatching(term) }
     private func accountsMatching(_ term: String) -> [String] {
         VM.accountLetters.filter { account in
@@ -1707,7 +1782,7 @@ struct QuickPanelView: View {
     }
     private var summaryColor: Color {
         if vm.phase == .failed { return ClaudeTheme.error }
-        if vm.isBusy { return ClaudeTheme.terracottaDeep }
+        if vm.isBusy { return ClaudeTheme.accentDeep }
         if vm.rows.contains(where: { $0.state == .warn }) { return ClaudeTheme.warning }
         if vm.rows.contains(where: { $0.state == .skip }) { return ClaudeTheme.muted }
         return vm.lastCheckSummary == "通过" ? ClaudeTheme.success : ClaudeTheme.muted
@@ -1726,8 +1801,9 @@ struct QuickPanelView: View {
             Divider().overlay(ClaudeTheme.cardBorder)
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    if page == .home { homeContent }
-                    else { detailContent }
+                    if page == .home {
+                        if launcher { launcherContent } else { homeContent }
+                    } else { detailContent }
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1736,21 +1812,49 @@ struct QuickPanelView: View {
             footer
         }
         .frame(width: 760, height: 560)
-        .background(ClaudeTheme.bgTop)
+        .background(ClaudeTheme.background)
         .clipShape(RoundedRectangle(cornerRadius: 22))
         .overlay(RoundedRectangle(cornerRadius: 22).stroke(ClaudeTheme.cardBorder, lineWidth: 1))
         .preferredColorScheme(.light)
         .onAppear {
             searchFocused = true
+            syncEscape()
             consumeNavigationRequest()
         }
         .onChange(of: vm.showSettingsSheet) { _ in consumeNavigationRequest() }
         .onChange(of: vm.showUpdateSheet) { _ in consumeNavigationRequest() }
-        .onChange(of: page) { _ in copied = false }
-        .onExitCommand {
-            if page == .home { onDismiss() }
-            else { show(.home) }
+        .onChange(of: vm.showSwitcherRequest) { _ in consumeNavigationRequest() }
+        .onChange(of: page) { _ in copied = false; syncEscape() }
+        .onChange(of: plugins.enabledIDs) { _ in modeChanged() }
+        .onReceive(plugins.exitRequests) { _ in
+            if plugins.active != nil { show(.home) } else { back() }
         }
+        .onExitCommand { back() }
+    }
+
+    /// 返回上一级：子页面回到来处，「Claude 切换器」回到首页，首页收起面板。
+    private func back() {
+        switch page {
+        case .home: onDismiss()
+        case .switcher: show(.home)
+        default: show(root == .switcher && launcher ? .switcher : .home)
+        }
+    }
+
+    /// 首页为插件入口时，Esc 在非首页先返回上一级；否则保持原有的收起面板。
+    private func syncEscape() {
+        plugins.escapeReturns = launcher && page != .home
+    }
+
+    /// 启用或停用插件后首页形态可能改变。
+    private func modeChanged() {
+        if !launcher {
+            root = .home
+            if page == .switcher { page = .home }
+            // 变回切换器首页而本次运行尚未检查过时，补做启动检查。
+            if page == .home { vm.auditIfIdle() }
+        }
+        syncEscape()
     }
 
     private var searchHeader: some View {
@@ -1762,22 +1866,34 @@ struct QuickPanelView: View {
                     .frame(width: 26, height: 32)
                     .accessibilityHidden(true)
             } else {
-                Button { show(.home) } label: {
+                Button { back() } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 20, weight: .regular))
                         .foregroundColor(ClaudeTheme.muted)
                         .frame(width: 26, height: 32)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("返回快捷面板")
+                .accessibilityLabel(page != .switcher && root == .switcher && launcher ? "返回 Claude 切换器" : "返回快捷面板")
             }
             if page == .home {
-                TextField("搜索账号、检查或操作…", text: $query)
+                TextField(launcher ? "搜索插件、账号或操作…" : "搜索账号、检查或操作…", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 23, weight: .regular))
                     .focused($searchFocused)
                     .onSubmit { performSearchResult(for: query) }
-                    .accessibilityLabel("搜索账号、检查或操作")
+                    .accessibilityLabel(launcher ? "搜索插件、账号或操作" : "搜索账号、检查或操作")
+            } else if page == .plugin, let plugin = plugins.active {
+                Label(plugin.title, systemImage: plugin.icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .background(ClaudeTheme.iconWell).clipShape(Capsule())
+                    .foregroundColor(ClaudeTheme.ink)
+                TextField(plugin.searchPlaceholder, text: $plugins.query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 20, weight: .regular))
+                    .focused($pluginSearchFocused)
+                    .onSubmit { plugins.submit() }
+                    .accessibilityLabel("在\(plugin.title)中搜索")
             } else {
                 Text(page.rawValue)
                     .font(.system(size: 23, weight: .medium))
@@ -1811,40 +1927,155 @@ struct QuickPanelView: View {
             }
             if !matchingActions.isEmpty {
                 sectionHeading(term.isEmpty ? "常用操作" : "匹配操作", detail: "")
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 6), spacing: 10) {
-                    ForEach(matchingActions, id: \.self) { action in actionButton(action) }
-                }
+                actionsGrid
+            }
+            // 没有启用插件时，这里只在搜索插件相关词时出现「管理插件」入口。
+            if !matchingPlugins.isEmpty || matchesPluginManager {
+                sectionHeading(term.isEmpty ? "插件" : "匹配插件", detail: "")
+                tileGrid { pluginTiles }
             }
             if term.isEmpty {
-                Button { show(.checks) } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "list.bullet.clipboard").foregroundColor(ClaudeTheme.terracottaDeep)
-                        Text("查看 14 项检查").foregroundColor(ClaudeTheme.ink)
-                        Spacer()
-                        checkDots
-                        Image(systemName: "chevron.right").font(.caption).foregroundColor(ClaudeTheme.muted)
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .padding(14)
-                    .background(ClaudeTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(ClaudeTheme.cardBorder))
-                }
-                .buttonStyle(.plain)
+                checksEntry
             } else if !matchingChecks.isEmpty {
                 sectionHeading("匹配检查", detail: "\(matchingChecks.count) 项")
                 checksGrid(matchingChecks)
             }
-            if !term.isEmpty && matchingAccounts.isEmpty && matchingActions.isEmpty && matchingChecks.isEmpty {
-                VStack(spacing: 9) {
-                    Image(systemName: "magnifyingglass").font(.title2)
-                    Text("没有找到“\(term)”").font(.callout)
-                    Text("试试账号 A、DNS、设置或更新").font(.caption)
-                }
-                .foregroundColor(ClaudeTheme.muted)
-                .frame(maxWidth: .infinity).padding(.vertical, 20)
+            if !term.isEmpty && matchingAccounts.isEmpty && matchingActions.isEmpty && matchingChecks.isEmpty
+                && matchingPlugins.isEmpty && !matchesPluginManager {
+                noResults("试试账号 A、DNS、设置或更新")
             }
         }
+    }
+
+    private var checksEntry: some View {
+        Button { show(.checks) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "list.bullet.clipboard").foregroundColor(ClaudeTheme.ink)
+                Text("查看 14 项检查").foregroundColor(ClaudeTheme.ink)
+                Spacer()
+                checkDots
+                Image(systemName: "chevron.right").font(.caption).foregroundColor(ClaudeTheme.muted)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(14)
+            .background(ClaudeTheme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(ClaudeTheme.cardBorder))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func noResults(_ hint: String) -> some View {
+        VStack(spacing: 9) {
+            Image(systemName: "magnifyingglass").font(.title2)
+            Text("没有找到“\(term)”").font(.callout)
+            Text(hint).font(.caption)
+        }
+        .foregroundColor(ClaudeTheme.muted)
+        .frame(maxWidth: .infinity).padding(.vertical, 20)
+    }
+
+    private func tileGrid<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 6), spacing: 10, content: content)
+    }
+
+    private var actionsGrid: some View {
+        tileGrid { ForEach(matchingActions, id: \.self) { action in actionButton(action) } }
+    }
+
+    // MARK: 插件入口首页（启用了任一插件时）
+    //
+    // 首页只列出功能图标，不显示检查结果，也不在打开时触发 14 项检查；
+    // 「Claude 切换器」与插件并列，点进去才检查环境。后台监测发现异常时图标带红色徽标。
+
+    private var matchesSwitcher: Bool { switcherMatches(term) }
+    private func switcherMatches(_ term: String) -> Bool {
+        term.isEmpty || "Claude 切换器 账号切换 环境检查 安检 switcher".localizedCaseInsensitiveContains(term)
+    }
+
+    private var switcherTile: some View {
+        PanelTile(title: "Claude 切换器", icon: "shield.lefthalf.filled",
+                  badge: vm.phase == .failed ? "!" : nil, badgeColor: ClaudeTheme.error) { show(.switcher) }
+            .help(vm.phase == .failed ? "环境检查未通过，点击查看" : "检查环境、切换账号；进入时检查环境")
+    }
+
+    private var launcherContent: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            if term.isEmpty {
+                tileGrid { switcherTile; pluginTiles }
+            } else {
+                if matchesSwitcher || !matchingPlugins.isEmpty || matchesPluginManager {
+                    sectionHeading("匹配功能", detail: "")
+                    tileGrid {
+                        if matchesSwitcher { switcherTile }
+                        pluginTiles
+                    }
+                }
+                if !matchingAccounts.isEmpty {
+                    sectionHeading("切换账号", detail: "每次切换前重新完成安全检查")
+                    HStack(spacing: 12) {
+                        ForEach(matchingAccounts, id: \.self) { account in accountButton(account) }
+                    }
+                }
+                if !matchingActions.isEmpty {
+                    sectionHeading("匹配操作", detail: "")
+                    actionsGrid
+                }
+                if !matchingChecks.isEmpty {
+                    sectionHeading("匹配检查", detail: "\(matchingChecks.count) 项")
+                    checksGrid(matchingChecks)
+                }
+                if !matchesSwitcher && matchingPlugins.isEmpty && !matchesPluginManager && matchingAccounts.isEmpty
+                    && matchingActions.isEmpty && matchingChecks.isEmpty {
+                    noResults("试试插件名、账号 A、DNS 或设置")
+                }
+            }
+        }
+    }
+
+    /// 「Claude 切换器」页面：原首页的检查摘要、账号、常用操作与 14 项检查入口。
+    private var switcherContent: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            summaryCard
+            if !vm.banner.isEmpty || !vm.note.isEmpty { operationMessage }
+            if vm.coreMissing { missingCore }
+            sectionHeading("切换账号", detail: "每次切换前重新完成安全检查")
+            HStack(spacing: 12) {
+                ForEach(VM.accountLetters, id: \.self) { account in accountButton(account) }
+            }
+            sectionHeading("常用操作", detail: "")
+            tileGrid { ForEach(QuickPanelAction.allCases, id: \.self) { action in actionButton(action) } }
+            checksEntry
+        }
+    }
+
+    // MARK: 插件入口（没有已启用的插件时，以下内容全部不显示）
+
+    private var matchingPlugins: [SwitcherPlugin] { plugins.matching(term) }
+    /// 「插件管理」入口：搜索插件相关词时出现；有已启用插件时也常驻在插件区末尾。
+    private var matchesPluginManager: Bool {
+        guard !plugins.plugins.isEmpty else { return false }
+        if term.isEmpty { return !plugins.enabled.isEmpty }
+        return "插件 插件管理 扩展 plugin plugins".localizedCaseInsensitiveContains(term)
+            || plugins.plugins.contains { ($0.title + " " + $0.keywords).localizedCaseInsensitiveContains(term) }
+    }
+    @ViewBuilder private var pluginTiles: some View {
+        ForEach(matchingPlugins.map { $0.id }, id: \.self) { id in
+            if let plugin = plugins.plugin(id) {
+                PanelTile(title: plugin.title, icon: plugin.icon, badge: plugin.badge) { open(plugin) }
+            }
+        }
+        if matchesPluginManager {
+            PanelTile(title: "管理插件", icon: "puzzlepiece.extension") { show(.plugins) }
+        }
+    }
+
+    private func open(_ plugin: SwitcherPlugin, query: String = "") {
+        guard !guardSettings.isApplying, plugins.open(plugin.id, query: query) else { return }
+        page = .plugin
+        self.query = ""
+        searchFocused = false
+        pluginSearchFocused = true
     }
 
     private var summaryCard: some View {
@@ -1857,12 +2088,12 @@ struct QuickPanelView: View {
             .frame(width: 52, height: 52)
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
-                    Text("Claude 切换器").font(.system(size: 17, weight: .semibold, design: .serif))
+                    Text("Claude 切换器").font(.system(size: 17, weight: .semibold))
                     Text("账号 \(vm.current)")
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(ClaudeTheme.terracottaTint).clipShape(Capsule())
-                        .foregroundColor(ClaudeTheme.terracottaDeep)
+                        .background(ClaudeTheme.accentTint).clipShape(Capsule())
+                        .foregroundColor(ClaudeTheme.accentDeep)
                 }
                 Text("最近检查 · \(vm.lastCheckSummary)")
                     .font(.system(size: 12)).foregroundColor(summaryColor)
@@ -1916,7 +2147,7 @@ struct QuickPanelView: View {
         let active = vm.current == account
         return Button {
             guard !guardSettings.isApplying else { return }
-            vm.switchTo(account)
+            switchAccount(account)
         } label: {
             HStack(spacing: 11) {
                 Text(account).font(.system(size: 22, weight: .medium, design: .rounded))
@@ -1934,7 +2165,7 @@ struct QuickPanelView: View {
             .foregroundColor(active ? .white : ClaudeTheme.ink)
             .padding(12)
             .frame(maxWidth: .infinity)
-            .background(active ? ClaudeTheme.terracottaDeep : ClaudeTheme.card)
+            .background(active ? ClaudeTheme.accent : ClaudeTheme.card)
             .clipShape(RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(active ? Color.clear : ClaudeTheme.cardBorder))
         }
@@ -1951,32 +2182,29 @@ struct QuickPanelView: View {
     }
 
     private func actionButton(_ action: QuickPanelAction) -> some View {
-        Button { perform(action) } label: {
-            VStack(spacing: 9) {
-                Image(systemName: action.icon)
-                    .font(.system(size: 20, weight: .regular))
-                    .foregroundColor(ClaudeTheme.terracottaDeep)
-                    .frame(width: 43, height: 43)
-                    .background(ClaudeTheme.terracottaTint)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                Text(action.title).font(.system(size: 11)).foregroundColor(ClaudeTheme.ink)
-            }
-            .frame(maxWidth: .infinity).padding(.vertical, 8)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(actionNeedsIdle(action) && vm.isBusy)
+        PanelTile(title: action.title, icon: action.icon) { perform(action) }
+            .disabled(actionNeedsIdle(action) && vm.isBusy)
     }
 
     private func actionNeedsIdle(_ action: QuickPanelAction) -> Bool {
         action == .check || action == .fix || action == .fingerprint
     }
 
+    /// 首页为插件入口时，从搜索结果发起的切换、检查与修复在「Claude 切换器」页面显示进度。
+    private func revealSwitcher() {
+        if launcher && page == .home { show(.switcher) }
+    }
+
+    private func switchAccount(_ account: String) {
+        vm.switchTo(account)
+        revealSwitcher()
+    }
+
     private func perform(_ action: QuickPanelAction) {
         guard !guardSettings.isApplying else { return }
         switch action {
-        case .check: vm.refresh()
-        case .fix: vm.fixAll()
+        case .check: vm.refresh(); revealSwitcher()
+        case .fix: vm.fixAll(); revealSwitcher()
         case .settings: show(.settings)
         case .fingerprint: show(.fingerprint); vm.inspectFingerprint()
         case .client: show(.client)
@@ -1988,19 +2216,39 @@ struct QuickPanelView: View {
         guard !guardSettings.isApplying else { return }
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
-        if let account = accountsMatching(term).first { vm.switchTo(account) }
+        if let account = accountsMatching(term).first { switchAccount(account) }
         else if let action = actionsMatching(term).first { perform(action) }
+        else if launcher && switcherMatches(term) { show(.switcher) }
+        else if let plugin = plugins.matching(term).first {
+            // 插件认领的输入（如任务单号）带入插件；按名称或关键词命中时不带入。
+            open(plugin, query: plugin.claims(query: term) ? term : "")
+        }
         else if !checksMatching(term).isEmpty { show(.checks) }
+        else if matchesPluginManager { show(.plugins) }
     }
 
     private func show(_ destination: QuickPanelPage) {
+        if destination != .plugin { plugins.close() }
+        // 从首页或「Claude 切换器」进入子页面时记住来处。
+        if destination == .home || destination == .switcher { root = .home }
+        else if page == .home || page == .switcher { root = page }
         page = destination
         query = ""
         searchFocused = destination == .home
         if destination == .settings { vm.loadCheckConfig(); guardSettings.refresh() }
+        if launcher {
+            // 首页不触发检查；用户进入「Claude 切换器」或查看检查项时才检查环境。
+            if destination == .switcher || destination == .checks { vm.auditIfStale() }
+        } else if destination == .home {
+            vm.auditIfIdle()
+        }
     }
 
     private func consumeNavigationRequest() {
+        if vm.showSwitcherRequest {
+            vm.showSwitcherRequest = false
+            if launcher && (page == .home || page == .plugin || page == .plugins) { show(.switcher) }
+        }
         if vm.showSettingsSheet {
             vm.showSettingsSheet = false
             show(.settings)
@@ -2014,6 +2262,7 @@ struct QuickPanelView: View {
     @ViewBuilder private var detailContent: some View {
         switch page {
         case .home: EmptyView()
+        case .switcher: switcherContent
         case .checks:
             summaryCard
             if !vm.banner.isEmpty || !vm.note.isEmpty { operationMessage }
@@ -2035,7 +2284,7 @@ struct QuickPanelView: View {
                 ForEach(VM.clientChoices, id: \.key) { choice in
                     Button { vm.setClient(choice.key) } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "network").foregroundColor(ClaudeTheme.terracottaDeep)
+                            Image(systemName: "network").foregroundColor(ClaudeTheme.ink)
                             Text(choice.label).font(.system(size: 13, weight: .medium)).foregroundColor(ClaudeTheme.ink)
                             Spacer()
                             if vm.currentClient == choice.key {
@@ -2067,6 +2316,12 @@ struct QuickPanelView: View {
                     Text(section.0).font(.system(size: 13, weight: .semibold)).foregroundColor(ClaudeTheme.ink)
                     Text(section.1).font(.system(size: 11)).foregroundColor(ClaudeTheme.muted).fixedSize(horizontal: false, vertical: true)
                 }
+            }
+        case .plugin:
+            if let plugin = plugins.active { plugin.makeView(query: $plugins.query) }
+        case .plugins:
+            PluginManagerView(host: plugins) { id in
+                if let plugin = plugins.plugin(id) { open(plugin) }
             }
         }
     }
@@ -2106,6 +2361,15 @@ struct QuickPanelView: View {
                 }
                 .labelsHidden().frame(width: 180).disabled(vm.isBusy || vm.isSwitchingClient)
             }
+            if !plugins.plugins.isEmpty {
+                HStack {
+                    Text("插件").font(.system(size: 12))
+                    Text(plugins.enabled.isEmpty ? "均未启用" : "已启用 \(plugins.enabled.count) 个")
+                        .font(.system(size: 11)).foregroundColor(ClaudeTheme.muted)
+                    Spacer()
+                    Button("管理插件…") { show(.plugins) }.controlSize(.small)
+                }
+            }
             if !vm.settingsMessage.isEmpty {
                 Text(vm.settingsMessage).font(.caption).foregroundColor(ClaudeTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2116,7 +2380,7 @@ struct QuickPanelView: View {
                 Spacer()
                 if vm.settingsBusy { ProgressView().scaleEffect(0.65).frame(width: 18) }
                 Button("保存并重新检查") { vm.saveCheckConfig() }
-                    .buttonStyle(.borderedProminent).tint(ClaudeTheme.terracottaDeep)
+                    .buttonStyle(.borderedProminent).tint(ClaudeTheme.accent)
                     .disabled(vm.settingsBusy || vm.isBusy)
             }
         }
@@ -2125,7 +2389,7 @@ struct QuickPanelView: View {
 
     private func detailIntro(_ title: String, subtitle: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.system(size: 18, weight: .semibold, design: .serif)).foregroundColor(ClaudeTheme.ink)
+            Text(title).font(.system(size: 18, weight: .semibold)).foregroundColor(ClaudeTheme.ink)
             Text(subtitle).font(.system(size: 11)).foregroundColor(ClaudeTheme.muted)
         }
     }
@@ -2169,9 +2433,9 @@ struct QuickPanelView: View {
             if !vm.banner.isEmpty { Text(vm.banner).font(.system(size: 12, weight: .medium)) }
             if !vm.note.isEmpty { Text(vm.note).font(.system(size: 11)) }
         }
-        .foregroundColor(vm.phase == .failed ? ClaudeTheme.error : ClaudeTheme.terracottaDeep)
+        .foregroundColor(vm.phase == .failed ? ClaudeTheme.error : ClaudeTheme.accentDeep)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12).background(ClaudeTheme.terracottaTint).clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(12).background(ClaudeTheme.accentTint).clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     private var missingCore: some View {
@@ -2179,7 +2443,7 @@ struct QuickPanelView: View {
             Text("安装核心后即可执行检查与账号切换").font(.system(size: 12)).foregroundColor(ClaudeTheme.muted)
             Spacer()
             Link("安装说明 ↗", destination: URL(string: "https://github.com/chenchao19934/claude-switcher#安装")!)
-                .font(.system(size: 12)).foregroundColor(ClaudeTheme.terracottaDeep)
+                .font(.system(size: 12)).foregroundColor(ClaudeTheme.accentDeep)
         }
     }
 
@@ -2432,9 +2696,9 @@ struct BodyguardSettingsView: View {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "shield.lefthalf.filled")
                     .font(.system(size: 15, weight: .regular))
-                    .foregroundColor(ClaudeTheme.terracottaDeep)
+                    .foregroundColor(ClaudeTheme.ink)
                     .frame(width: 30, height: 30)
-                    .background(ClaudeTheme.terracottaTint)
+                    .background(ClaudeTheme.iconWell)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 7) {
@@ -2444,9 +2708,9 @@ struct BodyguardSettingsView: View {
                         if settings.isDemo {
                             Text("演示")
                                 .font(.system(size: 9, weight: .medium))
-                                .foregroundColor(ClaudeTheme.terracottaDeep)
+                                .foregroundColor(ClaudeTheme.accentDeep)
                                 .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background(ClaudeTheme.terracottaTint)
+                                .background(ClaudeTheme.accentTint)
                                 .clipShape(Capsule())
                         }
                     }
@@ -2506,7 +2770,7 @@ struct BodyguardSettingsView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .tint(ClaudeTheme.terracottaDeep)
+                .tint(ClaudeTheme.accent)
                 .disabled(busy || !settings.canApply)
             }
 
@@ -2725,7 +2989,7 @@ struct ShortcutSettingsView: View {
             Text("点击录制，按下含 ⌃ / ⌥ / ⌘ 的组合；Esc 取消，Delete 停用。更改立即保存。")
                 .font(.system(size: 11)).foregroundColor(ClaudeTheme.muted)
             if !preferences.shortcutMessage.isEmpty {
-                Text(preferences.shortcutMessage).font(.system(size: 11)).foregroundColor(ClaudeTheme.terracottaDeep)
+                Text(preferences.shortcutMessage).font(.system(size: 11)).foregroundColor(ClaudeTheme.accentDeep)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -2749,6 +3013,7 @@ struct WidgetStatusSnapshot: Codable, Equatable {
     static func capture(_ vm: VM, checkedAt: Double) -> WidgetStatusSnapshot {
         let status: String
         switch vm.phase {
+        case .idle: status = "unknown"
         case .checking: status = "checking"
         case .ready: status = "ready"
         case .failed: status = "failed"
@@ -2812,6 +3077,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     let vm: VM
     let preferences: AppPreferences
     let guardSettings: BodyguardSettings
+    let plugins: PluginHost
     private(set) var mainWindow: NSWindow?
     private(set) var statusItem: NSStatusItem?
     private let hotKey = GlobalHotKey()
@@ -2828,17 +3094,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         vm = VM()
         preferences = AppPreferences(defaults: .standard)
         guardSettings = .live()
+        plugins = .live()
         enableSystemIntegration = true
         super.init()
         configurePreferences()
     }
 
-    // 测试默认关闭系统快捷键与共享容器写入，且不保存真实用户偏好。
+    // 测试默认关闭系统快捷键与共享容器写入，且不保存真实用户偏好；默认不带任何插件。
     init(vm: VM, preferences: AppPreferences = AppPreferences(), enableSystemIntegration: Bool = false,
-         guardSettings: BodyguardSettings = .unavailable()) {
+         guardSettings: BodyguardSettings = .unavailable(), plugins: PluginHost = .none()) {
         self.vm = vm
         self.preferences = preferences
         self.guardSettings = guardSettings
+        self.plugins = plugins
         self.enableSystemIntegration = enableSystemIntegration
         super.init()
         configurePreferences()
@@ -2889,7 +3157,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                   !self.preferences.isRecordingShortcut,
                   NSApplication.shared.modalWindow == nil, self.mainWindow?.attachedSheet == nil else { return event }
             if event.keyCode == UInt16(kVK_Escape) {
-                self.hidePanel()
+                self.handleEscape()
                 return nil
             }
             if self.preferences.shortcut == GlobalShortcut(event: event) {
@@ -2904,7 +3172,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             if result != noErr { preferences.shortcutMessage = "呼出快捷键注册失败（\(result)），请在检查设置中更换；菜单栏仍可使用" }
         }
         showMainWindow()
-        vm.start()
+        // 启用了插件时首页是插件入口：启动不做 14 项检查，进入「Claude 切换器」时再检查。
+        vm.start(audit: plugins.enabled.isEmpty)
         if let flag = CommandLine.arguments.firstIndex(of: "--update-token"),
            CommandLine.arguments.indices.contains(flag + 1) {
             vm.acknowledgeUpdate(token: CommandLine.arguments[flag + 1])
@@ -2917,6 +3186,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         vm.$phase.receive(on: RunLoop.main).sink { [weak self] phase in
             guard let self = self else { return }
             if phase == .checking { self.auditInFlight = true }
+            else if phase == .idle { self.auditInFlight = false }
             else if self.auditInFlight {
                 self.checkedAt = Date().timeIntervalSince1970
                 self.auditInFlight = false
@@ -2981,7 +3251,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     @objc private func menuOpen() { showMainWindow() }
     func recheckFromMenu() {
         guard !guardSettings.isApplying else { return }
-        vm.refresh(); showMainWindow()
+        vm.refresh(); vm.showSwitcherRequest = true; showMainWindow()
     }
     @objc private func menuRefresh() { recheckFromMenu() }
     @objc private func menuSettings() { showMainWindow(); vm.showSettingsSheet = true }
@@ -3001,7 +3271,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         togglePanel()
     }
 
-    func hidePanel() { mainWindow?.orderOut(nil) }
+    func hidePanel() {
+        // 正在使用的插件借此保存需要保留的内容（如 JSON 编辑器的历史）；没有插件打开时什么也不做。
+        plugins.flush()
+        mainWindow?.orderOut(nil)
+    }
+
+    /// 插件打开时 Esc 先退回首页；没有插件打开时保持原有的收起面板。
+    func handleEscape() {
+        if plugins.requestExit() { return }
+        hidePanel()
+    }
 
     func showMainWindow() {
         vm.prepareToShow()
@@ -3022,7 +3302,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             panel.contentView = NSHostingView(rootView: QuickPanelView(vm: vm,
                 onDismiss: { [weak self] in self?.hidePanel() },
                 shortcutSettings: AnyView(ShortcutSettingsView(preferences: preferences)),
-                guardSettings: guardSettings))
+                guardSettings: guardSettings, plugins: plugins))
             panel.delegate = self
             mainWindow = panel
         }
@@ -3036,6 +3316,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
 
     var canAutoDismiss: Bool {
+        // 需要从访达拖入文件的插件打开时，面板不因失去焦点而收起；Esc 与快捷键仍可收起。
+        guard !plugins.keepsPanelOpen else { return false }
         guard !vm.isBusy, !vm.settingsBusy, !guardSettings.isBusy, !preferences.isRecordingShortcut,
               NSApplication.shared.modalWindow == nil, mainWindow?.attachedSheet == nil else { return false }
         return !(mainWindow?.childWindows?.contains(where: { $0.isVisible }) ?? false)
@@ -3060,7 +3342,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool { hidePanel(); return false }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { vm.stopMonitoring() }
+    func applicationWillTerminate(_ notification: Notification) {
+        plugins.flush()
+        vm.stopMonitoring()
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         vm.canQuit && !guardSettings.isApplying ? .terminateNow : .terminateCancel
     }
@@ -3095,6 +3380,7 @@ struct MenuBarContent: View {
         Button("重新检查") {
             guard canOperate() else { return }
             vm.refresh()
+            vm.showSwitcherRequest = true
             showWindow()
         }
         .disabled(vm.isBusy || !canOperate())

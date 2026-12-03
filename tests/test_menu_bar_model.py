@@ -35,6 +35,8 @@ SCENARIOS = (
     "monitor_late_sample", "monitor_hidden_timer_and_stop", "monitor_stop_discards_inflight",
     "monitor_wake", "monitor_guard_application", "monitor_guard_late_sample",
     "snapshot_status_semantics", "snapshot_privacy",
+    "deferred_start", "deferred_audit_queued", "deferred_monitor",
+    "launcher_startup", "launcher_classic_unchanged", "launcher_search",
 )
 
 
@@ -53,6 +55,7 @@ class MenuBarModelTests(unittest.TestCase):
              "-target", f"{platform.machine()}-apple-macos13.0",
              "-module-cache-path", str(Path(cls.build.name) / "module-cache"),
              str(PROJECT / "app/main.swift"),
+             *(str(path) for path in sorted((PROJECT / "app/plugins").glob("*.swift"))),
              str(PROJECT / "tests/MenuBarModelTests.swift"),
              "-o", str(cls.binary), "-framework", "SwiftUI", "-framework", "AppKit"],
             cwd=PROJECT, capture_output=True, text=True, timeout=180,

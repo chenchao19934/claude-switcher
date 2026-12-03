@@ -15,7 +15,66 @@ final class FixtureDelegate: AppDelegate {
         }
         super.init(vm: VM(core: fakeCore.path, updateCommand: ["/bin/bash", fakeUpdater.path]),
                    enableSystemIntegration: CommandLine.arguments.contains("--hotkey"),
-                   guardSettings: .demo(core: CommandLine.arguments[1]))
+                   guardSettings: .demo(core: CommandLine.arguments[1]),
+                   plugins: CommandLine.arguments.contains("--plugins") ? Self.demoPlugins() : .none())
+    }
+
+    /// 假 Jira、假 TinyPNG、本机 OCR 与 JSON 编辑器：内存数据与内存凭据，不访问钥匙串、不联网、不保存偏好。
+    /// OCR 使用真实的本机识别与系统剪贴板（图片不离开本机）；JSON 历史只在内存里，不读写真实的历史文件。
+    private static func demoPlugins() -> PluginHost {
+        let store = MemoryJiraCredentialStore(JiraCredentials(site: "https://demo.atlassian.net",
+                                                              email: "demo@example.com", token: "demo"))
+        let transport = FakeJiraTransport()
+        transport.delay = 0.3
+        let jira = JiraPlugin(store: store, transport: transport, environment: [:], preferences: nil,
+                              opener: { print("DEMO open: \($0.absoluteString)"); fflush(stdout) })
+        let host = PluginHost(plugins: [jira, demoTinyPNG(), demoOCR(), demoJSON()], defaults: nil)
+        host.setEnabled(jira.id, true)
+        host.setEnabled("tinypng", true)
+        host.setEnabled("ocr", true)
+        host.setEnabled("json", true)
+        return host
+    }
+
+    /// 本机 OCR：识别引擎与剪贴板是真实的，选项不保存到偏好。
+    private static func demoOCR() -> OCRPlugin {
+        OCRPlugin(recognizer: VisionOCRRecognizer(), pasteboard: SystemOCRPasteboard(), preferences: nil,
+                  picker: OCRPlugin.openPanel,
+                  background: { work in DispatchQueue.global(qos: .userInitiated).async { work() } })
+    }
+
+    /// JSON 编辑器：历史放在内存里并带几条示例，退出演示即丢弃。
+    private static func demoJSON() -> JSONEditorPlugin {
+        let now = Date().timeIntervalSince1970
+        let samples = [
+            (#"{"code":0,"data":{"list":[{"id":1,"name":"示例"}],"total":1},"message":"ok"}"#, 600.0),
+            (#"{"name":"claude-switcher","version":"1.0.0","private":true}"#, 86_400.0),
+            (#"[{"sku":"A-100","qty":3},{"sku":"B-220","qty":1}]"#, 259_200.0),
+        ]
+        let records = samples.enumerated().map { index, sample in
+            JSONRecord(id: "demo-\(index)", title: JSONSummary.title(sample.0), text: sample.0,
+                       updated: now - sample.1)
+        }
+        return JSONEditorPlugin(store: MemoryJSONHistoryStore(records), copier: { text in
+            let board = NSPasteboard.general
+            board.clearContents()
+            return board.setString(text, forType: .string)
+        }, now: Date.init, makeID: { UUID().uuidString })
+    }
+
+    /// 假 TinyPNG：可以拖入、选择真实图片试用界面，但图片不会离开本机。
+    /// 「压缩结果」与原图字节完全相同，因此演示里点「覆盖原图」也不会改变文件内容。
+    private static func demoTinyPNG() -> TinyPNGPlugin {
+        let transport = FakeTinyTransport()
+        transport.delay = 0.4
+        transport.shrinker = { $0 }
+        return TinyPNGPlugin(
+            store: MemorySecretStore(Data(transport.validKey.utf8)), transport: transport,
+            environment: [:], preferences: nil,
+            tempRoot: FileManager.default.temporaryDirectory
+                .appendingPathComponent("claude-switcher-demo.tinypng", isDirectory: true),
+            pasteboard: SystemTinyPasteboard(), picker: TinyPNGPlugin.openPanel,
+            background: { work in DispatchQueue.global(qos: .userInitiated).async { work() } })
     }
 
     override func applicationDidFinishLaunching(_ notification: Notification) {

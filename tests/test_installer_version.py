@@ -54,6 +54,8 @@ class InstallerVersionTests(unittest.TestCase):
             "core/claude-switch.sh", "core/stun-probe.py", "core/desktop-update.py",
             "daemons/claude-bodyguard.sh", "daemons/tz-watchdog.sh", "daemons/bodyguard-settings.py",
             "installer/安装.command", "installer/卸载.command", "app/main.swift",
+            "app/plugins/PluginHost.swift", "app/plugins/JiraPlugin.swift", "app/plugins/TinyPNGPlugin.swift",
+            "app/plugins/OCRPlugin.swift", "app/plugins/JSONEditorPlugin.swift",
             "scripts/build-macos-widget.sh", "scripts/package-macos.sh", "scripts/verify-macos-update.py",
             "assets/icon-2048.png", "docs/MACOS-WIDGET.md", "docs/MACOS-UPDATES.md",
             "docs/screenshot.png", "docs/images/macos-background-polling.png",

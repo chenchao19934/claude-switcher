@@ -52,6 +52,10 @@ macOS 正式发布流程：维护者确定新的三段语义版本后，经当�
 
 跨身份保留（可选，默认关闭）：`~/.claude-switcher/keep-in-workspace.txt` 每行一个相对 Claude 数据目录的路径（如 `settings.json`、`skills/`），`#` 注释、空行忽略。切换时先收进 `~/.claude-switcher/keep-stage/`，还原目标账号后合并回去；绝对路径、含 `..` 和符号链接会跳过并记 WARN。文件不存在或为空时行为与未启用完全一致。只放通用配置，不要放登录态/缓存等账号专属文件。
 
+## 插件（macOS，可选）
+
+快捷面板内置插件框架，形态参考 uTools，详见 `docs/PLUGINS.md`。插件默认全部停用，在「检查设置 → 管理插件…」启用；全部停用时面板行为必须与接入前一致（首页即切换器页面，启动即检查）。启用任一插件后首页为功能入口，「Claude 切换器」与插件并列：启动与呼出面板只读取本机账号状态，不做 14 项检查，进入「Claude 切换器」或检查详情时才检查（60 秒内不重复）；后台 10 秒轮询监测不得因此改变，启动 Claude／切换账号仍各自重新完成严格安检，不得依赖首页是否检查过。现有四个插件：Jira 任务（Jira Cloud REST API v3，邮箱 + API Token）、TinyPNG（Tinify 官方 API `api.tinify.com`，API Key；迁移自同名 uTools 插件，打开期间面板不因失焦收起以便拖入文件）、OCR 文字识别（系统 Vision 框架本机识别，不联网、无凭据；进入插件后才读取剪贴板，有图片则自动识别）与 JSON 编辑器（本机格式化／校验／路径过滤，不联网、不执行脚本；侧边栏历史在离开插件、面板收起或退出 App 时记录）。边界不得放宽：插件不得依赖 `VM`、核心脚本、账号目录或守护进程，不得启动子进程；进入插件前不得读取凭据、访问钥匙串、访问文件或联网；不得写客户端日志与诊断包；凭据只进钥匙串或由用户以环境变量自管；业务数据默认只放内存，确需跨次保留时只能写该插件在 `~/Library/Application Support/claude-switcher/plugins/<插件 id>/` 下的专属文件（目录 700、文件 600、原子写入、有条数与体积上限、界面内可逐条删除与清空，不得写进 `~/.claude-switcher/`，不得存凭据），目前只有 JSON 编辑器的 `plugins/json/history.json`；只向用户填写的 https 站点或该插件写死的官方主机发请求并拒绝重定向，不得使用未公开接口或伪造来源 IP／请求头绕过限流；能用系统框架在本机完成的功能不接三方云接口；只处理用户亲手交给插件的文件，覆盖或删除前须在界面内二次确认；不加载运行时外部代码。不能直接安装 uTools／Raycast 等第三方插件（依赖 Electron／Node，且等于运行外部代码），需要其功能时按 `.claude/skills/switcher-plugin/SKILL.md` 的流程原生迁移；迁移或新增插件、改动 `app/plugins/` 前先读该 skill。新增插件须在 `PluginHost.live()` 登记，并把源文件加入 `scripts/gen-sums.sh`、`scripts/package-macos.sh` 与 `tests/test_installer_version.py` 的清单后重新生成 `SHA256SUMS`。隔离回归：`python3 -B -m unittest tests.test_plugin_model -v`；假数据预览：`bash scripts/dev-macos.sh run --plugins`。真实 Jira 连接、真实 Tinify 压缩、钥匙串读写、访达拖放与文件选择面板，OCR 的真实剪贴板流程与面板焦点行为，JSON 编辑器在真实面板里的输入／粘贴／撤销与收起、退出时的历史记录，以及已安装 App 中首页入口与延后检查的表现，均尚未做真机验收，不得宣称已验收。
+
 ## 独立代理诊断
 
 `bash core/claude-switch.sh diagnose-proxy --config /path/to/private-proxy.json` 只验证明确指定代理到 Claude 网页/API 的无认证传输，详见 README。它可直接从仓库运行，不适用上述安装/启动前置条件，不启动或关闭应用，不创建账号状态、不修改系统设置。输出 JSON；401/403 分别标注认证或访问状态，传输到达不等于账号可用、启动许可或防泄漏通过。不要为运行诊断先安装后台或改 TUN/时区。
@@ -146,7 +150,9 @@ Linux 用户使用 `linux/` 下的 bash 版本。**开始之前必须先理解�
 
 - 核心逻辑：`core/claude-switch.sh`（安检/切换/修复全在这一个文件）
 - 泄漏探针：`core/stun-probe.py`
-- 界面：`app/main.swift`（单文件 SwiftUI）
+- 界面：`app/main.swift`（SwiftUI 快捷面板、菜单栏与模型；配色集中在 `ClaudeTheme`，对齐 uTools：中性灰底、扁平、单一强调色，强调色只用于当前选中与主要按钮）
+- 插件：`app/plugins/`（`PluginHost.swift` 插件框架 / `JiraPlugin.swift` Jira 任务 / `TinyPNGPlugin.swift` TinyPNG / `OCRPlugin.swift` OCR 文字识别 / `JSONEditorPlugin.swift` JSON 编辑器；各处编译命令按 `app/plugins/*.swift` 通配）
+- 插件迁移与开发流程：`.claude/skills/switcher-plugin/`（`SKILL.md` 主流程 / `references/utools-mapping.md` uTools 对照 / `references/plugin-template.md` 代码模板）
 - 守护进程模板：`daemons/`
 - 安装器：`installer/`
 - Windows 版：`windows/`（核心 `claude-switch.ps1` / 界面 `SwitcherUI.ps1` / 安装器 `install.ps1` / 保镖 `claude-bodyguard.ps1`）

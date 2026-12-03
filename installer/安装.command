@@ -371,7 +371,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$REPO/core/desktop-update.py" "$APP/Contents/Resources/desktop-update.py" || exit 1
 # 必须带 -target,否则新 SDK 编出的二进制在老系统被拒启动
 if swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" \
-    "$REPO/app/main.swift" -o "$APP/Contents/MacOS/ClaudeSwitcher" \
+    "$REPO/app/main.swift" "$REPO/app/plugins/"*.swift -o "$APP/Contents/MacOS/ClaudeSwitcher" \
     -framework SwiftUI -framework AppKit; then
     echo "✓ App 编译完成"
 else
@@ -391,7 +391,7 @@ if [ -f "$PNG" ]; then
     iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns" 2>/dev/null \
         && echo "✓ 图标已生成" || echo "⚠️  图标生成失败(不影响使用)"
 fi
-APP_SOURCE_SHA=$(shasum -a 256 "$REPO/app/main.swift" | awk '{print $1}')
+APP_SOURCE_SHA=$(cat "$REPO/app/main.swift" "$REPO/app/plugins/"*.swift | shasum -a 256 | awk '{print $1}')
 APP_ICON_SHA=$(shasum -a 256 "$REPO/assets/icon-2048.png" | awk '{print $1}')
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
