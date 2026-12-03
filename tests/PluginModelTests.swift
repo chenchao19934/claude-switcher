@@ -830,11 +830,15 @@ struct PluginModelTests {
                 try f.file("shots/deep/c.webp", bytes: 300)
                 try f.file("shots/e.png", bytes: 90)
                 let plugin = try f.ready()
-                f.transport.delay = 0.02
+                // 先暂存应答再检查中间状态：靠短延迟抢时间窗口，在慢机器上会有上传提前完成。
+                f.transport.hold = true
                 plugin.add([f.input.appendingPathComponent("shots", isDirectory: true)])
                 try spin { plugin.batches.count == 1 }
                 try expect(plugin.badge == "5" && plugin.current?.totals.complete == false, "压缩期间徽标显示未结束的图片数")
                 try expect(plugin.batches[0].images.filter { $0.stage == .uploading }.count == TinyPNGPlugin.concurrency, "同时压缩的数量应受限")
+                f.transport.hold = false
+                f.transport.delay = 0.02
+                f.transport.flush()
                 try spin { plugin.current?.totals.complete == true }
                 let batch = plugin.batches[0]
                 try expect(batch.images.map { $0.name } == ["shots/a.png", "shots/b.jpg", "shots/d.jpeg", "shots/deep/c.webp", "shots/e.png"], "名称应相对所选文件夹的上级目录")
