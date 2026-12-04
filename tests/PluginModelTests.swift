@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 import Combine
 
-// 插件框架与各插件（Jira、TinyPNG、OCR、JSON 编辑器）的隔离回归：只使用 PluginFixtures.swift 中的假实现，
+// 插件框架、全局 AI 模型、最近使用的应用与各插件（Jira、TinyPNG、OCR、JSON 编辑器、待办）的隔离回归：只使用 PluginFixtures.swift 中的假实现，
 // 不访问钥匙串、不联网、不读取真实凭据，也不启动核心脚本。
 // TinyPNG 的图片都是写在隔离临时目录里的合成字节。
 
@@ -224,6 +224,140 @@ private final class JSONFixture {
         plugin.activate(query: "")
         return plugin
     }
+}
+
+/// 全局 AI 模型的假依赖：按服务商分开的内存凭据、假模型服务与隔离偏好。
+private final class AIFixture {
+    let secrets = MemoryAISecrets()
+    let transport = FakeAITransport()
+    private(set) var opened: [URL] = []
+    let suite = "claude-switcher-plugin-tests-\(UUID().uuidString)"
+    let defaults: UserDefaults
+
+    init() throws {
+        guard let defaults = UserDefaults(suiteName: suite) else { throw TestFailure(description: "无法创建隔离偏好") }
+        self.defaults = defaults
+    }
+
+    deinit { defaults.removePersistentDomain(forName: suite) }
+
+    func service() -> AIService {
+        AIService(secrets: { [unowned self] in self.secrets.store($0) }, transport: transport, preferences: defaults,
+                  opener: { [weak self] in self?.opened.append($0) })
+    }
+
+    /// 已选好服务商并保存了密钥。
+    func ready(_ provider: String = "zhipu", key: String = "sk-synthetic") -> AIService {
+        let service = service()
+        service.select(provider: provider)
+        if AIProviders.find(provider)?.needsKey == true {
+            service.keyInput = key
+            service.saveKey()
+        }
+        service.clearMessage()
+        return service
+    }
+
+    /// 发起一次调用并等到结果。
+    func answer(_ service: AIService, rule: String = "", variables: [String: String] = [:],
+                input: String = "内容") throws -> Result<String, AIFailure> {
+        var result: Result<String, AIFailure>?
+        service.complete(rule: rule, variables: variables, input: input) { result = $0 }
+        try spin { result != nil }
+        guard let value = result else { throw TestFailure(description: "没有得到调用结果") }
+        return value
+    }
+}
+
+/// 待办的假依赖：内存存储、假模型服务、固定时钟（东八区 2027-01-15 周五 16:00）与可预期的标识。
+private final class TodoFixture {
+    let ai: AIFixture
+    let service: AIService
+    let store: MemoryTodoStore
+    var clock = Date(timeIntervalSince1970: 1_800_000_000)
+    var failCopy = false
+    private(set) var copied: [String] = []
+    private var serial = 0
+
+    init(_ state: TodoLoad = .none, configured: Bool = true) throws {
+        ai = try AIFixture()
+        service = configured ? ai.ready() : ai.service()
+        store = MemoryTodoStore(state)
+    }
+
+    func plugin() -> TodoPlugin {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.firstWeekday = 2
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600) ?? .current
+        return TodoPlugin(store: store, ai: service, copier: { [unowned self] text in
+            guard !self.failCopy else { return false }
+            self.copied.append(text)
+            return true
+        }, now: { [unowned self] in self.clock }, makeID: { [unowned self] in
+            self.serial += 1
+            return "i\(self.serial)"
+        }, calendar: calendar)
+    }
+
+    func entered() -> TodoPlugin {
+        let plugin = plugin()
+        plugin.activate(query: "")
+        return plugin
+    }
+
+    /// 两个分组、五条任务：今天两条、本周一条、本月一条、更早一条。
+    static var sample: TodoData {
+        let now = 1_800_000_000.0
+        let day = 86_400.0
+        return TodoData(groups: [TodoGroup(id: "work", name: "工作"), TodoGroup(id: "life", name: "生活")], items: [
+            TodoItem(id: "t2", group: "work", text: "修复登录问题", done: true, created: now - 7_200, completed: now - 1_800),
+            TodoItem(id: "t1", group: "work", text: "写周报", done: false, created: now - 3_600, completed: nil),
+            TodoItem(id: "t3", group: "life", text: "买菜", done: false, created: now - 3 * day, completed: nil),
+            TodoItem(id: "t4", group: "work", text: "上月复盘", done: true, created: now - 20 * day, completed: now - 10 * day),
+            TodoItem(id: "t5", group: "life", text: "很久以前", done: false, created: now - 40 * day, completed: nil),
+        ], hideDone: false, doneLast: false)
+    }
+}
+
+/// 最近使用的应用的假依赖。
+private final class AppsFixture {
+    let catalog = FakeAppCatalog()
+    var clock = Date(timeIntervalSince1970: 1_800_000_000)
+    var launchOK = true
+    private(set) var launched: [String] = []
+    let suite = "claude-switcher-plugin-tests-\(UUID().uuidString)"
+    let defaults: UserDefaults
+
+    init() throws {
+        guard let defaults = UserDefaults(suiteName: suite) else { throw TestFailure(description: "无法创建隔离偏好") }
+        self.defaults = defaults
+    }
+
+    deinit { defaults.removePersistentDomain(forName: suite) }
+
+    func apps() -> RecentApps {
+        RecentApps(catalog: catalog, launcher: { [unowned self] url, done in
+            self.launched.append(url.path)
+            done(self.launchOK)
+        }, icons: { _ in nil }, preferences: defaults, own: "local.claude-switcher", now: { [unowned self] in self.clock })
+    }
+
+    static func app(_ name: String, _ path: String, _ bundle: String, used: Double?) -> LauncherApp {
+        LauncherApp(path: path, name: name, bundleID: bundle, lastUsed: used.map { Date(timeIntervalSince1970: $0) })
+    }
+
+    static let sample: [LauncherApp] = [
+        app("备忘录", "/System/Applications/Notes.app", "com.apple.Notes", used: 100),
+        app("微信", "/Applications/WeChat.app", "com.tencent.xinWeChat", used: 300),
+        app("Safari", "/Applications/Safari.app", "com.apple.Safari", used: 500),
+        app("计算器", "/System/Applications/Calculator.app", "com.apple.calculator", used: nil),
+        app("Xcode", "/Applications/Xcode.app", "com.apple.dt.Xcode", used: 400),
+        app("Safari", "/Applications/Safari.app", "com.apple.Safari", used: 500),
+        app("Claude", "/Applications/Claude.app", "com.anthropic.claudefordesktop", used: 900),
+        app("改名的 Claude", "/Applications/Renamed.app", "com.anthropic.claudefordesktop", used: 850),
+        app("辅助程序", "/Applications/Foo.app/Contents/Helpers/Helper.app", "com.example.helper", used: 800),
+        app("Claude 切换器", "/Users/demo/Desktop/Switcher.app", "local.claude-switcher", used: 700),
+    ]
 }
 
 private func jsonTree(_ text: String) throws -> JSONValue {
@@ -1781,6 +1915,743 @@ struct PluginModelTests {
                 host.flush()
                 try expect(probe.events == ["activate:"], "不需要保存内容的插件不受影响")
                 delegate.hidePanel()
+            // MARK: 全局 AI 模型
+
+            case "ai_endpoint_normalize":
+                try expect(AIEndpoint.normalize("https://api.example.com/v1/") == "https://api.example.com/v1"
+                           && AIEndpoint.normalize(" api.example.com/v1 ") == "https://api.example.com/v1"
+                           && AIEndpoint.normalize("HTTPS://API.Example.com") == "https://api.example.com", "应补全协议并去掉结尾斜杠")
+                try expect(AIEndpoint.normalize("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/v1"
+                           && AIEndpoint.normalize("http://localhost:1234") == "http://localhost:1234", "本机回环地址可以用 http")
+                for bad in ["", "   ", "http://api.example.com/v1", "http://127.0.0.1.example.com", "ftp://example.com",
+                            "https://user:pw@example.com", "https://example.com/v1?key=1", "https://example.com/#a",
+                            "https://example.com/a/../b", "https://intranet", "https://exa mple.com"] {
+                    try expect(AIEndpoint.normalize(bad) == nil, "应拒绝的地址：\(bad)")
+                }
+                try expect(Set(AIProviders.all.map { $0.id }).count == AIProviders.all.count, "服务商标识不得重复")
+                for provider in AIProviders.all where !provider.isCustom {
+                    try expect(AIEndpoint.normalize(provider.baseURL) == provider.baseURL, "内置地址应已是规范形式：\(provider.id)")
+                    try expect(provider.baseURL.hasPrefix("https://") || provider.id == "ollama", "只有本机模型使用 http：\(provider.id)")
+                    try expect(provider.keyPage.isEmpty || provider.keyPage.hasPrefix("https://"), "申请密钥的页面必须是 https：\(provider.id)")
+                }
+                try expect(AIProviders.find("ollama")?.needsKey == false && AIProviders.find("custom-anthropic")?.kind == .anthropic
+                           && AIProviders.find("nope") == nil, "应能按标识找到服务商")
+            case "ai_prompt":
+                try expect(AIPrompt.render("a {{x}} b {{y}} {{x}}", ["x": "1"]) == "a 1 b {{y}} 1", "应替换已知变量，未知变量原样保留")
+                try expect(AIPrompt.clean("<think>先想一想</think>\n答案") == "答案" && AIPrompt.clean("  你好 \n") == "你好", "应去掉思考段落与首尾空白")
+                try expect(AIPrompt.clean("```json\n[1]\n```") == "[1]" && AIPrompt.clean("```") == "```"
+                           && AIPrompt.clean("前言\n```\nx\n```") == "前言\n```\nx\n```", "只去掉包裹全文的代码围栏")
+            case "ai_idle_no_io":
+                let blank = try AIFixture()
+                let empty = blank.service()
+                try expect(!empty.ready && !empty.hasKey && empty.summary == "未配置" && empty.endpoint == nil && empty.provider == nil,
+                           "没有配置时应为未就绪")
+                empty.keyInput = "sk-x"; empty.saveKey(); empty.removeKey(); empty.openKeyPage(); empty.setModel("m"); empty.setEndpoint("https://a.example.com")
+                empty.test(); empty.loadModels()
+                try expect(blank.secrets.requests == 0 && blank.transport.calls.isEmpty && blank.opened.isEmpty, "未选择服务商时任何操作都不得访问钥匙串或联网")
+                let f = try AIFixture()
+                _ = f.ready()
+                let requests = f.secrets.requests
+                let service = f.service()
+                service.register(AIRule(id: "t.rule", owner: "测试", title: "规则", hint: "", system: "提示词", template: ""))
+                try expect(service.ready && service.hasKey && service.summary == "智谱 GLM · glm-4.7-flash"
+                           && service.endpoint == "https://open.bigmodel.cn/api/paas/v4" && service.text(of: "t.rule").system == "提示词"
+                           && !service.isCustomized("t.rule"), "重新启动后应从偏好恢复配置")
+                try expect(f.secrets.requests == requests && f.transport.calls.isEmpty, "恢复配置与判断是否就绪不得读取钥匙串或联网")
+                f.defaults.set(try JSONEncoder().encode(AIConfig(provider: "removed", model: "m", endpoint: "")), forKey: AIService.configKey)
+                try expect(f.service().provider == nil, "已不存在的服务商应被忽略")
+            case "ai_key_save_remove":
+                let f = try AIFixture()
+                let service = f.service()
+                service.select(provider: "deepseek")
+                try expect(!service.ready && service.config.model == "deepseek-chat" && f.secrets.requests == 0, "选择服务商应带出建议的模型名，且不访问钥匙串")
+                service.keyInput = "sk bad"; service.saveKey()
+                try expect(service.messageIsError && service.message.contains("完整的 API Key") && f.secrets.requests == 0, "含空格的密钥应被拒绝")
+                service.keyInput = "   "; service.saveKey()
+                try expect(service.messageIsError && !service.hasKey, "空密钥应被拒绝")
+                f.secrets.failSave = true
+                service.keyInput = "sk-good"; service.saveKey()
+                try expect(service.messageIsError && service.message.contains("钥匙串") && !service.hasKey && service.keyInput == "sk-good", "写入钥匙串失败时应保留输入并提示")
+                f.secrets.failSave = false
+                service.keyInput = "  sk-good\n"; service.saveKey()
+                try expect(service.hasKey && service.ready && service.keyInput.isEmpty && f.secrets.saved("deepseek") == "sk-good"
+                           && !service.messageIsError && !service.message.contains("sk-good"), "保存成功后清空输入框，提示里不得出现密钥")
+                try expect(f.defaults.stringArray(forKey: AIService.keyedKey) == ["deepseek"], "偏好里只记录哪些服务商已保存密钥")
+                try expect(!String(describing: f.defaults.persistentDomain(forName: f.suite) ?? [:]).contains("sk-good"), "密钥不得写入偏好")
+                service.select(provider: "openai")
+                try expect(!service.hasKey && !service.ready && service.config.model == "gpt-5-mini", "密钥按服务商分开保存")
+                service.select(provider: "deepseek")
+                try expect(service.ready && f.service().ready, "切回已保存密钥的服务商应直接就绪")
+                service.removeKey()
+                try expect(!service.hasKey && !service.ready && f.secrets.saved("deepseek") == nil
+                           && f.defaults.stringArray(forKey: AIService.keyedKey) == [], "移除密钥应同时清掉钥匙串与记录")
+                service.select(provider: "ollama")
+                try expect(!service.ready, "本机模型需要先填写模型名")
+                service.setModel("  qwen3:8b ")
+                try expect(service.ready && service.config.model == "qwen3:8b" && service.summary == "Ollama（本机模型） · qwen3:8b", "本机模型不需要密钥")
+                service.openKeyPage()
+                try expect(f.opened.isEmpty, "没有申请页面的服务商不打开浏览器")
+                service.select(provider: "zhipu"); service.openKeyPage()
+                try expect(f.opened.map { $0.host } == ["open.bigmodel.cn"], "应打开该服务商的密钥申请页面")
+            case "ai_request_shape":
+                let f = try AIFixture()
+                let service = f.ready()
+                service.register(AIRule(id: "t.rule", owner: "测试", title: "规则", hint: "",
+                                        system: "你是{{role}}。\n{{template}}", template: "模板：{{role}}"))
+                try expect(try f.answer(service, rule: "t.rule", variables: ["role": "助手"], input: "你好") == .success("好的"), "应返回模型的回答")
+                let openAI = f.transport.calls[0]
+                try expect(openAI.method == "POST" && openAI.url == "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+                           && openAI.headers["Authorization"] == "Bearer sk-synthetic", "OpenAI 兼容协议应带 Bearer 密钥访问 chat/completions")
+                try expect(Set(openAI.headers.keys) == ["Authorization", "Content-Type", "Accept"]
+                           && Set(openAI.body.keys) == ["model", "messages", "stream"], "请求只带必要的请求头与字段")
+                try expect(openAI.body["model"] as? String == "glm-4.7-flash" && openAI.body["stream"] as? Bool == false
+                           && openAI.system == "你是助手。\n模板：助手" && openAI.user == "你好", "应按规则渲染系统提示词与输出模板")
+                service.select(provider: "anthropic")
+                service.keyInput = "sk-ant-synthetic"; service.saveKey()
+                _ = try f.answer(service, rule: "t.rule", variables: ["role": "助手"], input: "你好")
+                let anthropic = f.transport.calls[1]
+                try expect(anthropic.url == "https://api.anthropic.com/v1/messages" && anthropic.headers["x-api-key"] == "sk-ant-synthetic"
+                           && anthropic.headers["anthropic-version"] == "2026-10-21" && anthropic.headers["Authorization"] == nil,
+                           "Anthropic 协议应带 x-api-key 与版本头访问 v1/messages")
+                try expect(Set(anthropic.body.keys) == ["model", "max_tokens", "messages", "system"]
+                           && anthropic.body["model"] as? String == "claude-opus-5-5" && anthropic.body["max_tokens"] as? Int == 16000
+                           && anthropic.system == "你是助手。\n模板：助手" && anthropic.user == "你好", "Anthropic 协议的字段应符合 Messages 接口")
+                service.select(provider: "ollama"); service.setModel("qwen3:8b")
+                _ = try f.answer(service, input: "你好")
+                let local = f.transport.calls[2]
+                try expect(local.url == "http://127.0.0.1:11434/v1/chat/completions" && local.headers["Authorization"] == nil
+                           && local.system.isEmpty && f.secrets.stores["ollama"] == nil, "本机模型不带密钥，也不访问钥匙串")
+                service.select(provider: "custom-openai")
+                service.setEndpoint("http://relay.example.com/v1"); service.setModel("m1")
+                service.keyInput = "k1"; service.saveKey()
+                try expect(!service.ready && service.endpoint == nil, "自定义地址不是 https 时不就绪")
+                try expect(try f.answer(service) == .failure(.badEndpoint) && f.transport.calls.count == 3, "地址无效时不得发出请求")
+                service.setEndpoint(" relay.example.com/v1/ ")
+                try expect(service.ready && service.endpoint == "https://relay.example.com/v1", "应归一化用户填写的地址")
+                _ = try f.answer(service)
+                try expect(f.transport.calls[3].url == "https://relay.example.com/v1/chat/completions"
+                           && f.transport.calls[3].headers["Authorization"] == "Bearer k1", "自定义服务商只向用户填写的地址发请求")
+                try expect(f.service().endpoint == "https://relay.example.com/v1", "自定义地址应保存到偏好")
+            case "ai_error_mapping":
+                let f = try AIFixture()
+                let service = f.ready()
+                let cases: [(Int, Any, AIFailure)] = [
+                    (401, ["error": ["message": "bad key"]], .unauthorized), (403, ["error": "forbidden"], .unauthorized),
+                    (404, ["error": ["message": "no model"]], .notFound), (429, ["error": ["message": "slow down"]], .rateLimited),
+                    (503, ["message": "busy"], .server(503)),
+                    (400, ["error": ["message": "bad\nrequest"]], .rejected(400, "bad request")),
+                    (422, ["message": String(repeating: "长", count: 300)], .rejected(422, String(repeating: "长", count: 160) + "…")),
+                    (200, ["choices": [Any]()], .empty), (200, ["choices": [["message": ["content": "  "]]]], .empty),
+                ]
+                for (status, body, expected) in cases {
+                    f.transport.override = { _ in .success(FakeAITransport.json(status, body)) }
+                    try expect(try f.answer(service) == .failure(expected), "HTTP \(status) 应映射为 \(expected)")
+                    try expect(!expected.message.isEmpty && !expected.message.contains("sk-synthetic"), "提示不得为空，也不得包含密钥")
+                }
+                f.transport.override = { _ in .success(AIResponse(status: 200, body: Data("<html>".utf8))) }
+                try expect(try f.answer(service) == .failure(.empty), "不是 JSON 的应答按没有内容处理")
+                f.transport.override = { _ in .failure(.transport("网络已断开")) }
+                try expect(try f.answer(service) == .failure(.transport("网络已断开")), "网络错误应原样上报")
+                f.transport.override = { _ in
+                    .success(FakeAITransport.json(200, ["choices": [["message": ["content": [["type": "text", "text": "分段"], ["type": "text", "text": "回答"]]]]]]))
+                }
+                try expect(try f.answer(service) == .success("分段回答"), "应支持分段的回答内容")
+                f.transport.override = nil
+                f.transport.reply = "<think>推理过程</think>\n```\n结论\n```"
+                try expect(try f.answer(service) == .success("结论"), "应去掉思考段落与代码围栏")
+                let sent = f.transport.calls.count
+                try expect(try f.answer(service, input: String(repeating: "x", count: AIClient.maxInputCharacters + 1)) == .failure(.tooLong)
+                           && f.transport.calls.count == sent, "内容过长时不得发出请求")
+                f.secrets.stores["zhipu"]?.saved = nil
+                try expect(try f.answer(service) == .failure(.missingKey) && f.transport.calls.count == sent, "钥匙串里没有密钥时不得发出请求")
+                service.select(provider: "anthropic"); service.keyInput = "sk-ant-synthetic"; service.saveKey()
+                f.transport.override = { _ in .success(FakeAITransport.json(200, ["stop_reason": "refusal", "content": [Any]()])) }
+                try expect(try f.answer(service) == .failure(.refused), "模型拒绝时应明确提示，而不是按没有内容处理")
+                let fresh = try AIFixture()
+                try expect(try fresh.answer(fresh.service()) == .failure(.notConfigured) && fresh.transport.calls.isEmpty
+                           && fresh.secrets.requests == 0, "没有配置时直接失败")
+                for failure in [AIFailure.notConfigured, .badEndpoint, .missingKey, .refused, .tooLong, .rejected(400, "")] {
+                    try expect(!failure.message.isEmpty, "每种失败都应有说明")
+                }
+            case "ai_models_and_test":
+                let f = try AIFixture()
+                let service = f.ready()
+                f.transport.hold = true
+                service.loadModels()
+                try expect(service.busy && service.message.contains("正在获取"), "获取模型列表时应显示进行中")
+                service.loadModels(); service.test()
+                try expect(f.transport.calls.count == 1, "进行中不重复发请求")
+                f.transport.flush()
+                try expect(!service.busy && service.models == ["glm-4-plus", "glm-4.7-flash"] && !service.messageIsError
+                           && service.message.contains("2 个模型"), "模型列表应去重并排序")
+                try expect(f.transport.calls[0].method == "GET" && f.transport.calls[0].url == "https://open.bigmodel.cn/api/paas/v4/models"
+                           && f.transport.calls[0].headers["Authorization"] == "Bearer sk-synthetic", "应读取服务商的模型列表接口")
+                f.transport.hold = false
+                service.setModel("glm-4-plus")
+                service.test()
+                try spin { !service.busy }
+                try expect(service.message == "连接正常：智谱 GLM · glm-4-plus" && !service.messageIsError
+                           && f.transport.calls[1].user == "请只回复两个字：正常" && f.transport.calls[1].body["model"] as? String == "glm-4-plus",
+                           "测试连接应只发一条极短的消息")
+                f.transport.override = { _ in .success(FakeAITransport.json(401, ["error": ["message": "bad"]])) }
+                service.test()
+                try spin { !service.busy }
+                try expect(service.messageIsError && service.message == AIFailure.unauthorized.message, "测试失败应说明原因")
+                f.transport.override = { _ in .success(FakeAITransport.json(200, ["data": [Any]()])) }
+                service.loadModels()
+                try spin { !service.busy }
+                try expect(service.messageIsError && service.message.contains("手动填写"), "没有模型列表时提示手动填写")
+                f.transport.override = nil
+                service.select(provider: "anthropic")
+                try expect(service.models.isEmpty && service.message.isEmpty, "切换服务商应清空模型列表与提示")
+                service.loadModels()
+                try expect(service.message == AIFailure.missingKey.message && f.transport.calls.count == 4, "没有密钥时不得发出请求")
+                service.keyInput = "sk-ant-synthetic"; service.saveKey()
+                service.loadModels()
+                try spin { !service.busy }
+                try expect(f.transport.calls[4].url == "https://api.anthropic.com/v1/models", "Anthropic 协议的模型列表在 v1/models")
+                service.select(provider: "groq")
+                service.keyInput = "gsk-synthetic"; service.saveKey()
+                service.test()
+                try expect(service.messageIsError && service.message.contains("请先填写模型名") && f.transport.calls.count == 5, "没有模型名时不得测试")
+                service.setModel(String(repeating: "m", count: 201))
+                try expect(service.config.model.isEmpty, "过长的模型名应被忽略")
+            case "ai_rules":
+                let f = try AIFixture()
+                let service = f.ready()
+                let rule = AIRule(id: "t.rule", owner: "测试", title: "示例规则", hint: "", system: "默认提示词 {{name}}", template: "默认模板")
+                service.register(rule); service.register(rule)
+                try expect(service.rules.count == 1 && service.text(of: "t.rule") == AIRuleText(system: rule.system, template: rule.template)
+                           && !service.isCustomized("t.rule") && service.text(of: "unknown") == AIRuleText(system: "", template: ""),
+                           "重复登记不产生重复规则；默认使用插件自带的规则")
+                try expect(!service.setRule("unknown", system: "x", template: ""), "不能修改没有登记的规则")
+                try expect(!service.setRule("t.rule", system: "  \n", template: "") && service.messageIsError, "系统提示词不能为空")
+                try expect(!service.setRule("t.rule", system: String(repeating: "x", count: AIService.maxRuleCharacters + 1), template: "")
+                           && !service.isCustomized("t.rule"), "规则过长应被拒绝")
+                try expect(service.setRule("t.rule", system: "自定义 {{name}}", template: "T") && service.isCustomized("t.rule")
+                           && service.message.contains("示例规则") && !service.messageIsError, "应能保存自定义规则")
+                _ = try f.answer(service, rule: "t.rule", variables: ["name": "值"])
+                try expect(f.transport.calls[0].system == "自定义 值", "调用时应使用自定义规则")
+                let again = f.service()
+                again.register(rule)
+                try expect(again.text(of: "t.rule") == AIRuleText(system: "自定义 {{name}}", template: "T"), "自定义规则应在重启后保留")
+                try expect(service.setRule("t.rule", system: rule.system, template: rule.template) && !service.isCustomized("t.rule")
+                           && f.defaults.data(forKey: AIService.rulesKey) == nil, "改回默认内容等同于恢复默认")
+                service.setRule("t.rule", system: "再改一次", template: "")
+                service.resetRule("t.rule")
+                try expect(!service.isCustomized("t.rule") && service.text(of: "t.rule").system == rule.system
+                           && service.message == "已恢复默认规则", "应能恢复默认规则")
+                _ = try f.answer(service, rule: "t.rule", variables: ["name": "值"])
+                try expect(f.transport.calls[1].system == "默认提示词 值", "恢复后调用使用默认规则")
+            case "ai_stale_dropped":
+                let f = try AIFixture()
+                let service = f.ready()
+                f.transport.hold = true
+                service.test()
+                try expect(service.busy, "测试进行中")
+                service.select(provider: "deepseek")
+                try expect(!service.busy && service.message.isEmpty, "切换服务商应立即结束进行中的状态")
+                f.transport.flush()
+                try expect(service.message.isEmpty && !service.busy, "切换服务商后，旧请求的结果应被丢弃")
+                service.select(provider: "zhipu")
+                var answers = 0
+                let cancelled = service.complete(rule: "", input: "x") { _ in answers += 1 }
+                cancelled.cancel()
+                f.transport.flush()
+                try expect(answers == 0 && cancelled.cancelled, "取消后的调用不再回调")
+                let live = service.complete(rule: "", input: "x") { _ in answers += 1 }
+                f.transport.flush()
+                try expect(answers == 1 && !live.cancelled, "未取消的调用正常回调")
+                service.loadModels()
+                service.removeKey()
+                f.transport.flush()
+                try expect(service.models.isEmpty && !service.busy && service.message.contains("已移除"), "移除密钥后，进行中的请求结果应被丢弃")
+            case "host_ai_entry":
+                let f = try TodoFixture()
+                let todo = f.plugin()
+                let probe = ProbePlugin(id: "probe", title: "探针")
+                let host = PluginHost(plugins: [probe, todo], defaults: nil, ai: f.service)
+                try expect(!host.showsAI, "没有启用插件时不显示 AI 模型入口")
+                host.setEnabled("probe", true)
+                try expect(!host.showsAI, "启用的插件都不调用模型时不显示 AI 模型入口")
+                host.setEnabled("todo", true)
+                try expect(host.showsAI, "启用了会调用模型的插件后显示 AI 模型入口")
+                var requests = 0
+                let subscription = host.aiSettingsRequests.sink { requests += 1 }
+                defer { subscription.cancel() }
+                f.service.openSettings()
+                try expect(requests == 1, "插件请求打开 AI 模型页时应通知面板")
+                let other = try TodoFixture()
+                let bare = PluginHost(plugins: [other.plugin()], defaults: nil)
+                bare.setEnabled("todo", true)
+                try expect(!bare.showsAI && bare.ai == nil && PluginHost.none().ai == nil && PluginHost.none().apps == nil,
+                           "没有接入全局 AI 的宿主不出现任何 AI 入口")
+
+            // MARK: 待办
+
+            case "todo_idle_no_io":
+                let f = try TodoFixture(.data(TodoFixture.sample))
+                let requests = f.ai.secrets.requests
+                let plugin = f.plugin()
+                try expect(f.service.rules.map { $0.id } == [TodoAI.generateRule, TodoAI.summaryRule]
+                           && f.service.rules.allSatisfy { $0.owner == "待办" && !$0.system.isEmpty }, "创建时只在内存里登记规则")
+                plugin.add("x"); plugin.addGroup("g"); plugin.toggle("t1"); plugin.remove("t1"); plugin.remove("t1")
+                plugin.clearDone(); plugin.clearDone(); plugin.setHideDone(true); plugin.setDoneLast(true); plugin.submit(query: "abc")
+                plugin.select("work"); plugin.renameGroup("work", to: "x"); plugin.removeGroup("work"); plugin.removeGroup("work")
+                plugin.edit("t1", text: "y"); plugin.move("t1", to: "life"); plugin.startOver()
+                plugin.draft = "文字"; plugin.extra = "补充"; plugin.generate(); plugin.summarize(); plugin.acceptSuggestions(); plugin.copyReport()
+                plugin.flush(); plugin.deactivate()
+                try expect(f.store.loads == 0 && f.store.saves == 0 && f.ai.transport.calls.isEmpty && f.ai.secrets.requests == requests
+                           && f.copied.isEmpty, "进入插件之前不得读写待办、访问钥匙串、联网或改写剪贴板")
+                try expect(plugin.badge == nil && !plugin.claims(query: "待办") && plugin.groups.isEmpty && plugin.items.isEmpty
+                           && !plugin.loaded && plugin.message.isEmpty && plugin.added == 0 && !plugin.hideDone, "进入之前应保持空白")
+                let host = PluginHost(plugins: [plugin], defaults: nil, ai: f.service)
+                try expect(host.matching("todo").isEmpty, "待办插件默认停用")
+                host.setEnabled("todo", true)
+                try expect(host.matching("待办").count == 1 && host.matching("TODO").count == 1 && plugin.badge == nil
+                           && !plugin.keepsPanelOpen && plugin.usesAI, "启用后可按名称与关键词找到，不改变面板的失焦收起")
+                host.flush()
+                try expect(f.store.loads == 0, "启用但未进入时不得读取待办")
+                host.open("todo")
+                try expect(f.store.loads == 1 && plugin.groups.map { $0.name } == ["工作", "生活"] && plugin.selected == "work"
+                           && plugin.badge == "3", "进入插件时才读取待办；徽标为未完成数量")
+                host.close(); host.open("todo")
+                try expect(f.store.loads == 1 && f.store.saves == 0 && f.ai.transport.calls.isEmpty, "待办只读取一次；没有改动时不写入，也不联网")
+            case "todo_tasks":
+                let f = try TodoFixture()
+                let plugin = f.entered()
+                try expect(plugin.groups.map { $0.name } == ["待办"] && plugin.items.isEmpty && f.store.saves == 0 && plugin.badge == nil,
+                           "第一次使用时有一个默认分组，且不立即写文件")
+                try expect(plugin.add("  第一件事\n第二行  ") && plugin.items[0].text == "第一件事 第二行" && f.store.saves == 1
+                           && plugin.items[0].created == f.clock.timeIntervalSince1970 && !plugin.items[0].done, "任务应为单行并立即保存")
+                try expect(!plugin.add("   ") && !plugin.add("x", to: "nope") && plugin.items.count == 1, "空内容与不存在的分组应被拒绝")
+                plugin.add(String(repeating: "长", count: 600))
+                try expect(plugin.items[0].text.count == TodoPlugin.maxText && plugin.items.count == 2, "新任务排在最前，过长的内容被截断")
+                let id = plugin.items[1].id
+                f.clock = f.clock.addingTimeInterval(60)
+                plugin.toggle(id)
+                try expect(plugin.items[1].done && plugin.items[1].completed == f.clock.timeIntervalSince1970 && plugin.badge == "1", "勾选应记录完成时间")
+                plugin.toggle(id); plugin.toggle("nope")
+                try expect(!plugin.items[1].done && plugin.items[1].completed == nil && plugin.badge == "2", "取消勾选应清掉完成时间")
+                try expect(plugin.edit(id, text: " 改过的 ") && plugin.items[1].text == "改过的"
+                           && !plugin.edit(id, text: "  ") && !plugin.edit("nope", text: "x"), "应能修改任务内容，空内容被拒绝")
+                let saves = f.store.saves
+                try expect(plugin.edit(id, text: "改过的") && f.store.saves == saves, "内容没有变化时不重复保存")
+                plugin.remove(id)
+                try expect(plugin.removingItem == id && plugin.items.count == 2 && f.store.saves == saves, "第一次点删除只进入确认")
+                plugin.cancelConfirm()
+                try expect(plugin.removingItem == nil, "应能取消删除")
+                plugin.remove(id); plugin.remove(id)
+                try expect(plugin.items.count == 1 && plugin.items[0].id != id && f.store.data?.items.count == 1, "确认后才删除")
+                plugin.submit(query: "搜索词变任务")
+                try expect(plugin.items[0].text == "搜索词变任务" && plugin.added == 1, "在搜索框回车应添加为新任务")
+                plugin.submit(query: "")
+                plugin.mode = .generate
+                plugin.submit(query: "不该添加")
+                try expect(plugin.added == 1 && plugin.items.count == 2, "空搜索词或不在清单页时回车不添加")
+                let again = f.plugin()
+                again.activate(query: "")
+                try expect(again.items == plugin.items && again.groups == plugin.groups, "重新启动后任务仍在")
+            case "todo_groups":
+                let f = try TodoFixture(.data(TodoFixture.sample))
+                let plugin = f.entered()
+                try expect(plugin.count(in: "work") == (1, 3) && plugin.count(in: "life") == (2, 2) && plugin.current?.name == "工作",
+                           "应统计各分组未完成与全部数量")
+                try expect(plugin.addGroup(" 学习 ") && plugin.groups.last?.name == "学习" && plugin.selected == plugin.groups.last?.id,
+                           "新分组应被选中")
+                try expect(!plugin.addGroup("学习") && plugin.message == "已有同名分组" && plugin.messageIsError && !plugin.addGroup("  "),
+                           "同名与空名分组应被拒绝")
+                try expect(plugin.addGroup(String(repeating: "名", count: 50)) && plugin.groups.last?.name.count == TodoPlugin.maxGroupName
+                           && plugin.message.isEmpty, "分组名过长时截断；成功后清掉之前的错误提示")
+                try expect(plugin.renameGroup("life", to: " 家里 ") && plugin.groups[1].name == "家里" && !plugin.renameGroup("life", to: "工作")
+                           && !plugin.renameGroup("nope", to: "x") && !plugin.renameGroup("life", to: " "), "应能重命名分组，重名被拒绝")
+                plugin.select("life"); plugin.select("nope")
+                try expect(plugin.selected == "life", "只能选中存在的分组")
+                plugin.move("t1", to: "life"); plugin.move("t1", to: "nope")
+                try expect(plugin.count(in: "life") == (3, 3) && plugin.count(in: "work") == (0, 2), "应能把任务移到其他分组")
+                plugin.removeGroup("life")
+                try expect(plugin.removingGroup == "life" && plugin.groups.count == 4, "第一次点删除分组只进入确认")
+                plugin.select("work")
+                try expect(plugin.removingGroup == nil, "切换分组应取消待确认的删除")
+                plugin.select("life")
+                plugin.removeGroup("life"); plugin.removeGroup("life")
+                try expect(!plugin.groups.contains { $0.id == "life" } && plugin.items.map { $0.id } == ["t2", "t4"]
+                           && plugin.selected == "work" && f.store.data?.items.count == 2, "确认后删除分组及其中的任务，并选中第一个分组")
+                for group in plugin.groups where group.id != "work" {
+                    plugin.removeGroup(group.id); plugin.removeGroup(group.id)
+                }
+                plugin.removeGroup("work"); plugin.removeGroup("work")
+                try expect(plugin.groups.map { $0.id } == ["work"] && plugin.message == "至少保留一个分组" && plugin.items.count == 2, "最后一个分组不能删除")
+                var added = 0
+                while plugin.addGroup("分组\(added)") { added += 1 }
+                try expect(plugin.groups.count == TodoPlugin.maxGroups && plugin.message.contains("上限") && plugin.messageIsError, "分组数量有上限")
+            case "todo_filters":
+                let f = try TodoFixture(.data(TodoFixture.sample))
+                let plugin = f.entered()
+                try expect(plugin.visible("").map { $0.id } == ["t2", "t1", "t4"], "默认按保存的顺序显示当前分组的任务")
+                try expect(plugin.visible("登录").map { $0.id } == ["t2"] && plugin.visible(" 周报 ").map { $0.id } == ["t1"]
+                           && plugin.visible("zzz").isEmpty, "应按搜索词筛选")
+                plugin.setDoneLast(true)
+                try expect(plugin.visible("").map { $0.id } == ["t1", "t2", "t4"], "已完成的任务置底")
+                plugin.setHideDone(true)
+                try expect(plugin.visible("").map { $0.id } == ["t1"] && plugin.visible("登录").isEmpty, "隐藏已完成的任务")
+                try expect(f.store.data?.hideDone == true && f.store.data?.doneLast == true && f.store.saves == 2, "显示选项应保存")
+                plugin.setHideDone(true)
+                try expect(f.store.saves == 2, "选项没有变化时不重复保存")
+                let again = f.plugin()
+                again.activate(query: "")
+                try expect(again.hideDone && again.doneLast, "显示选项应在重启后保留")
+                plugin.setHideDone(false)
+                plugin.clearDone()
+                try expect(plugin.clearingDone && plugin.items.count == 5, "第一次点清除只进入确认")
+                plugin.cancelConfirm()
+                try expect(!plugin.clearingDone, "应能取消清除")
+                plugin.clearDone(); plugin.clearDone()
+                try expect(plugin.items.map { $0.id } == ["t1", "t3", "t5"] && plugin.message == "已清除 2 条已完成的任务" && !plugin.messageIsError,
+                           "确认后只清除当前分组里已完成的任务")
+                plugin.select("life"); plugin.clearDone()
+                try expect(!plugin.clearingDone && plugin.items.count == 3, "没有已完成的任务时不进入确认")
+            case "todo_limits_and_failures":
+                let work = TodoGroup(id: "work", name: "工作")
+                let many = (0..<(TodoPlugin.maxItems + 5)).map {
+                    TodoItem(id: "m\($0)", group: "work", text: "任务\($0)", done: false, created: 1, completed: nil)
+                }
+                let orphan = TodoItem(id: "o", group: "gone", text: "没有分组", done: false, created: 1, completed: nil)
+                let full = try TodoFixture(.data(TodoData(groups: [work], items: [orphan] + many, hideDone: false, doneLast: false)))
+                let crowded = full.entered()
+                try expect(crowded.items.count == TodoPlugin.maxItems && !crowded.items.contains { $0.id == "o" } && crowded.badge == "99",
+                           "读取时丢弃没有分组的任务并限制数量；徽标最多显示 99")
+                try expect(!crowded.add("再来一条") && crowded.message.contains("上限") && crowded.messageIsError && full.store.saves == 0, "任务数量有上限")
+                let groups = (0..<40).map { TodoGroup(id: "g\($0)", name: "分组\($0)") }
+                let wide = try TodoFixture(.data(TodoData(groups: groups, items: [], hideDone: false, doneLast: false)))
+                try expect(wide.entered().groups.count == TodoPlugin.maxGroups, "读取时限制分组数量")
+                let hollow = try TodoFixture(.data(TodoData(groups: [], items: [orphan], hideDone: true, doneLast: false)))
+                let rebuilt = hollow.entered()
+                try expect(rebuilt.groups.map { $0.name } == ["待办"] && rebuilt.items.isEmpty && rebuilt.hideDone, "没有分组的数据应补一个默认分组")
+                let g = try TodoFixture()
+                let failing = g.entered()
+                g.store.failSave = true
+                try expect(failing.add("存不下") && failing.items.count == 1 && failing.messageIsError && failing.message.contains("无法保存"),
+                           "保存失败时任务仍留在界面上，并提示没有保存")
+                g.store.failSave = false
+                failing.add("可以了")
+                try expect(failing.message.isEmpty && g.store.data?.items.count == 2, "恢复后应保存全部任务并清掉错误提示")
+                let h = try TodoFixture(.unreadable)
+                let broken = h.entered()
+                try expect(broken.unreadable && broken.messageIsError && broken.message.contains("无法读取") && broken.groups.count == 1,
+                           "文件无法读取时应提示，且不当作没有数据")
+                broken.add("临时记一条")
+                try expect(h.store.saves == 0 && broken.items.count == 1, "文件无法读取时不得覆盖它")
+                broken.startOver()
+                try expect(!broken.unreadable && h.store.saves == 1 && h.store.data?.items.map { $0.text } == ["临时记一条"]
+                           && !broken.messageIsError, "用户确认重新开始后才覆盖旧文件，已记下的任务保留")
+                broken.startOver()
+                try expect(h.store.saves == 1, "重新开始只生效一次")
+            case "todo_file_store":
+                let root = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("claude-switcher-todo-tests-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: root) }
+                let url = root.appendingPathComponent("plugins/todo/todos.json")
+                let store = FileTodoStore(url: url)
+                try expect(store.load() == .none && !FileManager.default.fileExists(atPath: root.path), "读取不存在的待办不得创建任何文件")
+                let data = TodoData(groups: [TodoGroup(id: "g", name: "工作")], items: [
+                    TodoItem(id: "1", group: "g", text: "值", done: true, created: 1_800_000_000.5, completed: 1_800_000_100),
+                    TodoItem(id: "2", group: "g", text: "未完成", done: false, created: 1, completed: nil),
+                ], hideDone: true, doneLast: false)
+                try expect(store.save(data) && store.load() == .data(data), "应能写入并原样读回")
+                let fileMode = (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
+                let folderMode = (try FileManager.default.attributesOfItem(atPath: url.deletingLastPathComponent().path)[.posixPermissions] as? NSNumber)?.intValue
+                try expect(fileMode == 0o600 && folderMode == 0o700, "待办文件与目录应仅本人可读写")
+                try expect(try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path) == ["todos.json"], "不应留下临时文件")
+                try Data("not json".utf8).write(to: url)
+                try expect(store.load() == .unreadable, "损坏的文件应报告为无法读取，而不是当作没有数据")
+                try Data(#"{"version":2,"data":{"groups":[],"items":[],"hideDone":false,"doneLast":false}}"#.utf8).write(to: url)
+                try expect(store.load() == .unreadable, "不认识的版本不读取")
+                try expect(store.save(data) && store.load() == .data(data), "损坏后仍可重新写入")
+                let outside = root.appendingPathComponent("outside.json")
+                try Data(#"{"version":1,"data":{"groups":[{"id":"x","name":"外面"}],"items":[],"hideDone":false,"doneLast":false}}"#.utf8).write(to: outside)
+                try FileManager.default.removeItem(at: url)
+                try FileManager.default.createSymbolicLink(at: url, withDestinationURL: outside)
+                try expect(store.load() == .unreadable, "待办文件是符号链接时不读取")
+                try expect(store.save(data) && store.load() == .data(data), "写入应替换符号链接本身")
+                try expect(try String(contentsOf: outside, encoding: .utf8).contains("外面"), "不得改动符号链接指向的文件")
+                try expect(FileTodoStore.standard().url.path.hasSuffix("/Library/Application Support/claude-switcher/plugins/todo/todos.json"),
+                           "正式位置应在本人的 Application Support 下")
+            case "todo_ai_parse":
+                try expect(TodoAI.parse(#"["确认接口字段", "补充错误提示"]"#) == ["确认接口字段", "补充错误提示"], "应解析 JSON 数组")
+                try expect(TodoAI.parse("```json\n[\"a\", \"b\"]\n```") == ["a", "b"] && TodoAI.parse("好的，以下是待办：\n[\"a\"]\n希望有帮助") == ["a"],
+                           "应容忍代码围栏与前后的说明文字")
+                try expect(TodoAI.parse(#"[{"text":"甲"},{"title":"乙"},{"content":"丙"},{"x":1},5]"#) == ["甲", "乙", "丙"], "应容忍对象数组")
+                try expect(TodoAI.parse("- 买菜\n* 做饭\n1. 洗碗\n2、拖地\n3) 倒垃圾\n• 休息\n- [ ] 复盘\n- [x] 归档\n\n   \n")
+                           == ["买菜", "做饭", "洗碗", "拖地", "倒垃圾", "休息", "复盘", "归档"], "不是 JSON 时按行拆分并去掉列表符号")
+                try expect(TodoAI.parse("3.14 是圆周率\n[紧急] 修复 [登录] 问题") == ["3.14 是圆周率", "[紧急] 修复 [登录] 问题"], "不误删正文里的数字与方括号")
+                try expect(TodoAI.parse("甲\n甲\n 乙 ") == ["甲", "乙"] && TodoAI.parse(#"["甲", " 甲 ", ""]"#) == ["甲"], "应去重并忽略空项")
+                try expect(TodoAI.parse((1...40).map { "- 任务\($0)" }.joined(separator: "\n")).count == TodoAI.maxSuggestions, "建议数量有上限")
+                try expect(TodoAI.parse("<think>想一想\n- 假的</think>\n[\"真的\"]") == ["真的"], "思考段落里的内容不算待办")
+                try expect(TodoAI.parse("[]").isEmpty && TodoAI.parse("").isEmpty && TodoAI.parse("  \n ").isEmpty, "没有可执行事项时为空")
+                try expect(TodoAI.parse(String(repeating: "字", count: 600)).first?.count == TodoPlugin.maxText, "过长的一条被截断")
+            case "todo_ai_generate":
+                let f = try TodoFixture(.data(TodoFixture.sample))
+                let plugin = f.entered()
+                plugin.mode = .generate
+                plugin.generate()
+                try expect(plugin.messageIsError && plugin.message.contains("请先输入") && f.ai.transport.calls.isEmpty && !plugin.generating,
+                           "没有输入文字时不得调用模型")
+                plugin.draft = "  周五前完成联调，另外补一下登录页的错误提示  "
+                f.ai.transport.reply = #"["完成联调（周五前）", "补充登录页的错误提示", "完成联调（周五前）"]"#
+                plugin.generate()
+                try expect(plugin.generating && plugin.suggestions.isEmpty && plugin.message.isEmpty, "生成中应显示进行状态")
+                plugin.generate()
+                try spin { !plugin.generating }
+                try expect(f.ai.transport.calls.count == 1, "生成中不重复发请求")
+                let call = f.ai.transport.calls[0]
+                try expect(call.host == "open.bigmodel.cn" && call.user == "周五前完成联调，另外补一下登录页的错误提示", "只把输入框里的文字发给所选服务商")
+                try expect(call.system.contains("当前时间：2027-01-15 16:00") && call.system.contains("当前分组：工作")
+                           && call.system.contains("JSON 数组") && !call.system.contains("{{"), "系统提示词应带上时间与当前分组")
+                try expect(!String(describing: call.body).contains("写周报") && !String(describing: call.body).contains("买菜"), "拆待办时不发送已有的待办")
+                try expect(plugin.suggestions.map { $0.text } == ["完成联调（周五前）", "补充登录页的错误提示"]
+                           && plugin.suggestions.allSatisfy { $0.picked } && plugin.items.count == 5 && f.store.saves == 0,
+                           "模型的回答先作为建议展示，不直接写入待办")
+                plugin.pick(1, false); plugin.pick(9, true)
+                plugin.acceptSuggestions()
+                try expect(plugin.items.count == 6 && plugin.items[0].text == "完成联调（周五前）" && plugin.items[0].group == "work"
+                           && plugin.suggestions.isEmpty && plugin.draft.isEmpty && plugin.mode == .list
+                           && plugin.message == "已加入 1 条待办到「工作」" && f.store.data?.items.count == 6, "只加入勾选的建议并回到清单")
+                plugin.select("life")
+                plugin.mode = .generate
+                plugin.draft = "三件事"
+                f.ai.transport.reply = "- 甲\n- 乙\n- 丙"
+                plugin.generate()
+                try spin { !plugin.generating }
+                try expect(f.ai.transport.calls[1].system.contains("当前分组：生活"), "分组名随当前分组变化")
+                plugin.acceptSuggestions()
+                try expect(plugin.items.prefix(3).map { $0.text } == ["甲", "乙", "丙"] && plugin.items.prefix(3).allSatisfy { $0.group == "life" },
+                           "多条建议应保持模型给出的顺序，并加入当前分组")
+                plugin.mode = .generate
+                plugin.draft = "没有事项"
+                f.ai.transport.reply = "[]"
+                plugin.generate()
+                try spin { !plugin.generating }
+                try expect(plugin.suggestions.isEmpty && plugin.message.contains("没有从这段文字里拆出待办") && !plugin.messageIsError, "没有拆出待办时给出提示")
+                f.ai.transport.reply = #"["只看不加"]"#
+                plugin.generate()
+                try spin { !plugin.generating }
+                plugin.pick(0, false)
+                plugin.acceptSuggestions()
+                try expect(plugin.suggestions.count == 1 && plugin.items.count == 9, "没有勾选任何建议时不加入")
+                plugin.discardSuggestions()
+                try expect(plugin.suggestions.isEmpty && plugin.items.count == 9 && plugin.draft == "没有事项", "放弃建议不改动待办，保留输入的文字")
+            case "todo_ai_summary":
+                let f = try TodoFixture(.data(TodoFixture.sample))
+                let plugin = f.entered()
+                try expect(plugin.rangeText(.day) == "2027-01-15" && plugin.rangeText(.week) == "2027-01-11 至 2027-01-17"
+                           && plugin.rangeText(.month) == "2027-01-01 至 2027-01-31", "统计范围为今天、本周（周一起）与本月")
+                try expect(plugin.reportItems(.day).map { $0.id } == ["t2", "t1"] && plugin.reportItems(.week).map { $0.id } == ["t2", "t1", "t3"]
+                           && plugin.reportItems(.month).map { $0.id } == ["t2", "t1", "t3", "t4"], "取范围内创建或完成的任务，跨全部分组")
+                plugin.mode = .summary
+                plugin.period = .week
+                plugin.extra = " 参加了评审会 "
+                f.ai.transport.reply = "## 工作周报\n- 完成 1 项"
+                plugin.summarize()
+                try expect(plugin.summarizing && plugin.report.isEmpty, "生成中应显示进行状态")
+                plugin.summarize()
+                try spin { !plugin.summarizing }
+                try expect(f.ai.transport.calls.count == 1, "生成中不重复发请求")
+                let call = f.ai.transport.calls[0]
+                try expect(call.system.contains("工作周报撰写助手") && call.system.contains("统计范围：2027-01-11 至 2027-01-17")
+                           && call.system.contains("## 工作周报（2027-01-11 至 2027-01-17）") && call.system.contains("当前时间：2027-01-15 16:00")
+                           && !call.system.contains("{{"), "系统提示词应带上总结类型、范围与渲染后的输出模板")
+                guard let payload = try JSONSerialization.jsonObject(with: Data(call.user.utf8)) as? [String: Any],
+                      let tasks = payload["tasks"] as? [[String: Any]] else { throw TestFailure(description: "用户内容应为 JSON 对象") }
+                try expect(tasks.count == 3 && payload["extra"] as? String == "参加了评审会" && Set(payload.keys) == ["tasks", "extra"],
+                           "只发送范围内的待办与补充内容")
+                try expect(tasks[0]["text"] as? String == "修复登录问题" && tasks[0]["group"] as? String == "工作" && tasks[0]["done"] as? Bool == true
+                           && tasks[0]["created_at"] as? String == "2027-01-15 14:00" && tasks[0]["completed_at"] as? String == "2027-01-15 15:30"
+                           && tasks[1]["completed_at"] as? String == "" && tasks[2]["group"] as? String == "生活", "每条待办带内容、分组与时间")
+                try expect(!call.user.contains("很久以前") && !call.user.contains("上月复盘"), "范围之外的待办不得发送")
+                try expect(plugin.report == "## 工作周报\n- 完成 1 项" && f.store.saves == 0, "总结只显示在界面上，不写入待办")
+                plugin.copyReport()
+                try expect(f.copied == ["## 工作周报\n- 完成 1 项"] && plugin.message == "已复制总结", "应能复制总结")
+                f.failCopy = true
+                plugin.copyReport()
+                try expect(plugin.messageIsError && f.copied.count == 1, "复制失败应提示")
+                plugin.period = .day
+                plugin.extra = ""
+                plugin.summarize()
+                try spin { !plugin.summarizing }
+                try expect(f.ai.transport.calls[1].system.contains("工作日报撰写助手") && f.ai.transport.calls[1].system.contains("## 工作日报（2027-01-15）"),
+                           "日报使用当天的范围")
+                let blank = try TodoFixture()
+                let empty = blank.entered()
+                empty.summarize()
+                try expect(empty.messageIsError && empty.message.contains("没有待办") && blank.ai.transport.calls.isEmpty && !empty.summarizing,
+                           "范围内没有待办也没有补充内容时不得调用模型")
+                empty.extra = "只有补充"
+                empty.summarize()
+                try spin { !empty.summarizing }
+                try expect(blank.ai.transport.calls.count == 1 && blank.ai.transport.calls[0].user.contains("只有补充") && empty.report == "好的",
+                           "只有补充内容时也可以生成")
+            case "todo_ai_unconfigured_and_stale":
+                let f = try TodoFixture(.data(TodoFixture.sample), configured: false)
+                let plugin = f.entered()
+                plugin.draft = "内容"
+                plugin.extra = "补充"
+                plugin.generate(); plugin.summarize()
+                try expect(!plugin.generating && !plugin.summarizing && plugin.message == AIFailure.notConfigured.message && plugin.messageIsError
+                           && f.ai.transport.calls.isEmpty && f.ai.secrets.requests == 0, "没有配置模型时提示去配置，不访问钥匙串、不联网")
+                f.service.select(provider: "zhipu")
+                f.service.keyInput = "sk-synthetic"; f.service.saveKey()
+                f.ai.transport.override = { _ in .success(FakeAITransport.json(401, ["error": ["message": "bad key"]])) }
+                plugin.generate()
+                try spin { !plugin.generating }
+                try expect(plugin.message == AIFailure.unauthorized.message && plugin.messageIsError && plugin.suggestions.isEmpty
+                           && !plugin.message.contains("sk-synthetic"), "调用失败应说明原因，且不暴露密钥")
+                plugin.summarize()
+                try spin { !plugin.summarizing }
+                try expect(plugin.message == AIFailure.unauthorized.message && plugin.report.isEmpty, "总结失败同样说明原因")
+                f.ai.transport.override = nil
+                f.ai.transport.hold = true
+                plugin.generate()
+                try expect(plugin.generating && plugin.message.isEmpty, "重新生成时清掉上一次的错误")
+                plugin.cancelGenerate()
+                try expect(!plugin.generating, "应能取消生成")
+                f.ai.transport.flush()
+                try expect(plugin.suggestions.isEmpty, "取消后的回答应被丢弃")
+                plugin.summarize()
+                plugin.cancelSummary()
+                f.ai.transport.flush()
+                try expect(!plugin.summarizing && plugin.report.isEmpty, "取消后的总结应被丢弃")
+                plugin.generate(); plugin.summarize()
+                try expect(plugin.generating && plugin.summarizing, "两种生成可以同时进行")
+                plugin.deactivate()
+                try expect(!plugin.generating && !plugin.summarizing, "离开插件应取消进行中的生成")
+                f.ai.transport.flush()
+                try expect(plugin.suggestions.isEmpty && plugin.report.isEmpty && plugin.draft == "内容", "离开后到达的回答应被丢弃，输入的文字保留")
+                f.ai.transport.hold = false
+                try expect(f.service.setRule(TodoAI.generateRule, system: "只输出一行：{{groupName}}", template: ""), "应能修改拆待办的规则")
+                plugin.generate()
+                try spin { !plugin.generating }
+                try expect(f.ai.transport.calls.last?.system == "只输出一行：工作", "插件调用时应使用用户修改后的规则")
+                try expect(f.service.setRule(TodoAI.summaryRule, system: "按模板写{{summaryType}}：\n{{template}}", template: "# {{summaryType}} {{range}}"),
+                           "应能修改总结的规则与输出模板")
+                plugin.period = .day
+                plugin.summarize()
+                try spin { !plugin.summarizing }
+                try expect(f.ai.transport.calls.last?.system == "按模板写日报：\n# 日报 2027-01-15", "输出模板里的变量也应被替换")
+                f.service.resetRule(TodoAI.summaryRule)
+                try expect(f.service.text(of: TodoAI.summaryRule).template == TodoAI.summaryTemplate, "应能恢复默认规则")
+
+            // MARK: 最近使用的应用
+
+            case "apps_default_off":
+                let f = try AppsFixture()
+                f.catalog.apps = AppsFixture.sample
+                let apps = f.apps()
+                try expect(!apps.enabled && apps.recent.isEmpty && apps.apps.isEmpty, "最近使用的应用默认关闭")
+                apps.refresh()
+                apps.open(AppsFixture.sample[2])
+                try expect(f.catalog.loads == 0 && apps.matching("safari").isEmpty && f.launched.isEmpty, "关闭时不查询、不匹配、不打开")
+                let probe = ProbePlugin(id: "probe", title: "探针")
+                let host = PluginHost(plugins: [probe], defaults: nil, apps: apps)
+                host.setEnabled("probe", true)
+                host.panelWillShow()
+                try expect(f.catalog.loads == 0, "关闭时呼出面板不查询应用")
+                var changes = 0
+                let subscription = host.objectWillChange.sink { changes += 1 }
+                defer { subscription.cancel() }
+                apps.setEnabled(true)
+                try expect(f.catalog.loads == 1 && apps.enabled && f.defaults.bool(forKey: RecentApps.enabledKey) && changes > 0,
+                           "用户打开后才查询，并刷新首页")
+                host.panelWillShow()
+                try expect(f.catalog.loads == 1, "一分钟内不重复查询")
+                f.clock = f.clock.addingTimeInterval(RecentApps.staleAfter + 1)
+                host.setEnabled("probe", false)
+                host.panelWillShow()
+                try expect(f.catalog.loads == 1, "没有启用插件时首页不是功能入口，不查询应用")
+                host.setEnabled("probe", true)
+                host.panelWillShow()
+                try expect(f.catalog.loads == 2, "超过一分钟后呼出面板重新查询")
+                try expect(f.apps().enabled, "开关应在重启后保留")
+                apps.setEnabled(false)
+                f.clock = f.clock.addingTimeInterval(RecentApps.staleAfter + 1)
+                host.panelWillShow()
+                try expect(apps.apps.isEmpty && f.catalog.loads == 2 && !f.defaults.bool(forKey: RecentApps.enabledKey) && !f.apps().enabled,
+                           "关闭后清空清单并停止查询")
+            case "apps_refresh_sort_match":
+                let f = try AppsFixture()
+                f.catalog.apps = AppsFixture.sample
+                let apps = f.apps()
+                apps.setEnabled(true)
+                try expect(apps.apps.map { $0.name } == ["Safari", "Xcode", "微信", "备忘录", "计算器"], "按上次使用时间排序，没用过的排最后，重复路径只留一个")
+                try expect(apps.recent.map { $0.name } == ["Safari", "Xcode", "微信", "备忘录"], "最近使用只列出用过的应用")
+                try expect(!apps.apps.contains { $0.name.contains("Claude") || $0.bundleID.hasPrefix("com.anthropic.") || $0.name == "辅助程序" },
+                           "Claude 桌面版、嵌在其他应用里的辅助程序与切换器自身不得列出")
+                try expect(apps.matching("weixin").map { $0.name } == ["微信"] && apps.matching("WX").map { $0.name } == ["微信"]
+                           && apps.matching("bwl").map { $0.name } == ["备忘录"] && apps.matching(" SAF ").map { $0.name } == ["Safari"],
+                           "应支持名称、全拼与拼音首字母，忽略大小写")
+                try expect(apps.matching("计算").map { $0.name } == ["计算器"], "没用过的应用也能搜到")
+                try expect(apps.matching("x").map { $0.name } == ["Xcode", "微信"], "名称以搜索词开头的排在前面")
+                try expect(apps.matching("claude").isEmpty && apps.matching("").isEmpty && apps.matching("zzz").isEmpty, "搜不到 Claude 桌面版；空搜索词不匹配")
+                let claude = AppsFixture.sample[6]
+                try expect(!RecentApps.allowed(claude, own: "") && !RecentApps.allowed(AppsFixture.sample[7], own: "")
+                           && !RecentApps.allowed(AppsFixture.sample[8], own: "") && !RecentApps.allowed(AppsFixture.sample[9], own: "local.claude-switcher")
+                           && RecentApps.allowed(AppsFixture.sample[9], own: "") && RecentApps.allowed(AppsFixture.sample[0], own: "x")
+                           && !RecentApps.allowed(AppsFixture.app("文档", "/Applications/readme.txt", "", used: 1), own: ""),
+                           "按文件名与标识排除 Claude，改了名也排除")
+                f.catalog.apps = (1...20).map { AppsFixture.app("App\($0)", "/Applications/App\($0).app", "com.example.app\($0)", used: Double($0)) }
+                apps.refresh()
+                try expect(apps.apps.count == 5 && f.catalog.loads == 1, "一分钟内不重复查询")
+                f.clock = f.clock.addingTimeInterval(RecentApps.staleAfter + 1)
+                apps.refresh()
+                try expect(f.catalog.loads == 2 && apps.apps.count == 20 && apps.recent.count == RecentApps.shown
+                           && apps.recent.first?.name == "App20" && apps.matching("app").count == RecentApps.shown, "首页与搜索结果都有数量上限")
+            case "apps_open":
+                let f = try AppsFixture()
+                f.catalog.apps = AppsFixture.sample
+                let apps = f.apps()
+                apps.setEnabled(true)
+                guard let wechat = apps.apps.first(where: { $0.name == "微信" }), let xcode = apps.apps.first(where: { $0.name == "Xcode" }) else {
+                    throw TestFailure(description: "示例应用应在清单里")
+                }
+                apps.open(wechat)
+                try expect(f.launched == ["/Applications/WeChat.app"] && apps.apps.first?.name == "微信"
+                           && apps.apps.first?.lastUsed == f.clock && apps.message.isEmpty, "打开后该应用排到最前")
+                f.launchOK = false
+                apps.open(xcode)
+                try expect(apps.message == "无法打开「Xcode」" && f.launched.count == 2, "打开失败应提示")
+                f.launchOK = true
+                apps.open(AppsFixture.sample[6])
+                apps.open(AppsFixture.app("不在清单里", "/Applications/Ghost.app", "com.example.ghost", used: 1))
+                try expect(f.launched.count == 2, "Claude 桌面版与不在清单里的应用不得被打开")
+                f.catalog.hold = true
+                f.clock = f.clock.addingTimeInterval(RecentApps.staleAfter + 1)
+                apps.refresh()
+                apps.setEnabled(false)
+                f.catalog.flush()
+                try expect(apps.apps.isEmpty && !apps.enabled, "关闭后到达的查询结果应被丢弃")
+                apps.open(wechat)
+                try expect(f.launched.count == 2, "关闭后不得打开应用")
+            case "panel_apps_search":
+                _ = NSApplication.shared
+                let f = try AppsFixture()
+                f.catalog.apps = AppsFixture.sample
+                let apps = f.apps()
+                apps.setEnabled(true)
+                let todo = try TodoFixture()
+                let host = PluginHost(plugins: [todo.plugin()], defaults: nil, ai: todo.service, apps: apps)
+                let vm = VM(core: "/nonexistent/claude-switch.sh", monitorInterval: nil)
+                var dismissed = 0
+                let view = QuickPanelView(vm: vm, onDismiss: { dismissed += 1 }, plugins: host)
+                view.performSearchResult(for: "safari")
+                try expect(f.launched.isEmpty && dismissed == 0, "没有启用插件时首页是切换器本身，不搜索应用")
+                host.setEnabled("todo", true)
+                view.performSearchResult(for: "safari")
+                try expect(f.launched == ["/Applications/Safari.app"] && dismissed == 1, "首页为功能入口时回车打开匹配的应用并收起面板")
+                view.performSearchResult(for: "claude")
+                try expect(f.launched.count == 1 && host.activeID == nil, "不能经搜索打开 Claude 桌面版")
+                view.performSearchResult(for: "待办")
+                try expect(host.activeID == "todo" && f.launched.count == 1 && todo.store.loads == 1, "插件优先于应用")
+                try expect(!vm.isBusy && vm.current == "?" && todo.ai.transport.calls.isEmpty, "打开应用与进入插件不得触发检查、账号切换或联网")
             default:
                 throw TestFailure(description: "未知测试场景：\(name)")
             }

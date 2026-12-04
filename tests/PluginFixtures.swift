@@ -487,3 +487,155 @@ final class MemoryJSONHistoryStore: JSONHistoryStore {
         return true
     }
 }
+
+// MARK: - AI 模型
+
+/// 按服务商分开的内存凭据，并记录是否被访问过。
+final class MemoryAISecrets {
+    private(set) var stores: [String: MemorySecretStore] = [:]
+    /// 为 true 时保存一律失败（模拟钥匙串被拒）。
+    var failSave = false
+    /// 取用凭据存储的次数：进入插件或设置页之前应为 0。
+    private(set) var requests = 0
+
+    func store(_ provider: String) -> PluginSecretStore {
+        requests += 1
+        let store = stores[provider] ?? MemorySecretStore()
+        store.failSave = failSave
+        stores[provider] = store
+        return store
+    }
+
+    func saved(_ provider: String) -> String? {
+        stores[provider]?.saved.flatMap { String(data: $0, encoding: .utf8) }
+    }
+}
+
+/// 内存中的假模型服务：按 OpenAI 兼容与 Anthropic 两种协议的形状应答，不联网。
+final class FakeAITransport: AITransport {
+    struct Call {
+        let method: String
+        let url: String
+        let host: String
+        let path: String
+        let headers: [String: String]
+        let body: [String: Any]
+
+        /// 请求里的系统提示词（两种协议位置不同）。
+        var system: String {
+            if let system = body["system"] as? String { return system }
+            let messages = body["messages"] as? [[String: Any]] ?? []
+            return messages.first { $0["role"] as? String == "system" }?["content"] as? String ?? ""
+        }
+
+        /// 请求里的用户内容。
+        var user: String {
+            let messages = body["messages"] as? [[String: Any]] ?? []
+            return messages.last { $0["role"] as? String == "user" }?["content"] as? String ?? ""
+        }
+    }
+
+    /// 模型回答的文字。
+    var reply = "好的"
+    /// 返回非 nil 时按请求内容决定回答的文字。
+    var responder: ((Call) -> String?)?
+    /// 返回非 nil 时替代默认应答。
+    var override: ((Call) -> Result<AIResponse, AIFailure>?)?
+    var modelNames = ["glm-4.7-flash", "glm-4-plus", "glm-4.7-flash"]
+    /// 为 true 时应答暂存，直到 flush()；用于验证取消与过期回调被丢弃。
+    var hold = false
+    var delay: TimeInterval = 0
+    private(set) var calls: [Call] = []
+    private var pending: [() -> Void] = []
+
+    func send(_ request: URLRequest, completion: @escaping (Result<AIResponse, AIFailure>) -> Void) {
+        let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        let call = Call(method: request.httpMethod ?? "GET", url: request.url?.absoluteString ?? "",
+                        host: request.url?.host ?? "", path: request.url?.path ?? "",
+                        headers: request.allHTTPHeaderFields ?? [:], body: body)
+        calls.append(call)
+        let result = override?(call) ?? .success(respond(call))
+        let deliver = { completion(result) }
+        if hold { pending.append(deliver) }
+        else if delay > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: deliver) }
+        else { DispatchQueue.main.async(execute: deliver) }
+    }
+
+    func flush() {
+        let queued = pending
+        pending = []
+        queued.forEach { $0() }
+    }
+
+    static func json(_ status: Int, _ object: Any) -> AIResponse {
+        AIResponse(status: status, body: (try? JSONSerialization.data(withJSONObject: object)) ?? Data())
+    }
+
+    private func respond(_ call: Call) -> AIResponse {
+        let text = responder?(call) ?? reply
+        if call.path.hasSuffix("/models") {
+            return Self.json(200, ["data": modelNames.map { ["id": $0] }])
+        }
+        if call.path.hasSuffix("/v1/messages") {
+            return Self.json(200, ["content": [["type": "text", "text": text]], "stop_reason": "end_turn"])
+        }
+        if call.path.hasSuffix("/chat/completions") {
+            return Self.json(200, ["choices": [["message": ["role": "assistant", "content": text]]]])
+        }
+        return Self.json(404, ["error": ["message": "not found"]])
+    }
+}
+
+// MARK: - 待办
+
+/// 内存中的待办存储，并记录读写次数。
+final class MemoryTodoStore: TodoStore {
+    var state: TodoLoad
+    var failSave = false
+    private(set) var loads = 0
+    private(set) var saves = 0
+
+    init(_ state: TodoLoad = .none) { self.state = state }
+
+    var data: TodoData? {
+        if case .data(let data) = state { return data }
+        return nil
+    }
+
+    func load() -> TodoLoad {
+        loads += 1
+        return state
+    }
+
+    func save(_ data: TodoData) -> Bool {
+        saves += 1
+        guard !failSave else { return false }
+        state = .data(data)
+        return true
+    }
+}
+
+// MARK: - 最近使用的应用
+
+/// 内存中的应用清单，并记录查询次数。
+final class FakeAppCatalog: AppCatalog {
+    var apps: [LauncherApp]
+    /// 为 true 时结果暂存，直到 flush()。
+    var hold = false
+    private(set) var loads = 0
+    private var pending: [() -> Void] = []
+
+    init(_ apps: [LauncherApp] = []) { self.apps = apps }
+
+    func load(completion: @escaping ([LauncherApp]) -> Void) {
+        loads += 1
+        let found = apps
+        if hold { pending.append { completion(found) } } else { completion(found) }
+    }
+
+    func flush() {
+        let queued = pending
+        pending = []
+        queued.forEach { $0() }
+    }
+}

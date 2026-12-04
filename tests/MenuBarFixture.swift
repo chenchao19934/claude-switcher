@@ -19,7 +19,7 @@ final class FixtureDelegate: AppDelegate {
                    plugins: CommandLine.arguments.contains("--plugins") ? Self.demoPlugins() : .none())
     }
 
-    /// 假 Jira、假 TinyPNG、本机 OCR 与 JSON 编辑器：内存数据与内存凭据，不访问钥匙串、不联网、不保存偏好。
+    /// 假 Jira、假 TinyPNG、本机 OCR、JSON 编辑器与待办（配假模型服务）：内存数据与内存凭据，不访问钥匙串、不联网、不保存偏好。
     /// OCR 使用真实的本机识别与系统剪贴板（图片不离开本机）；JSON 历史只在内存里，不读写真实的历史文件。
     private static func demoPlugins() -> PluginHost {
         let store = MemoryJiraCredentialStore(JiraCredentials(site: "https://demo.atlassian.net",
@@ -28,12 +28,73 @@ final class FixtureDelegate: AppDelegate {
         transport.delay = 0.3
         let jira = JiraPlugin(store: store, transport: transport, environment: [:], preferences: nil,
                               opener: { print("DEMO open: \($0.absoluteString)"); fflush(stdout) })
-        let host = PluginHost(plugins: [jira, demoTinyPNG(), demoOCR(), demoJSON()], defaults: nil)
+        let ai = demoAI()
+        let host = PluginHost(plugins: [jira, demoTinyPNG(), demoOCR(), demoJSON(), demoTodo(ai)], defaults: nil,
+                              ai: ai, apps: demoApps())
         host.setEnabled(jira.id, true)
         host.setEnabled("tinypng", true)
         host.setEnabled("ocr", true)
         host.setEnabled("json", true)
+        host.setEnabled("todo", true)
         return host
+    }
+
+    /// 假模型服务：密钥放在内存里，回答是写死的示例，不联网、不访问钥匙串、不保存偏好。
+    private static func demoAI() -> AIService {
+        let secrets = MemoryAISecrets()
+        let transport = FakeAITransport()
+        transport.delay = 0.6
+        transport.responder = { call in
+            if call.system.contains("JSON 数组") {
+                return #"["确认演示需求的范围", "补充登录页的错误提示", "周五前完成联调并回归"]"#
+            }
+            if call.user.contains("\"tasks\"") {
+                return "## 工作总结（演示）\n\n### 一、完成情况\n- 这是隔离演示里的示例回答，没有调用任何模型\n\n### 二、进行中与未完成\n- 无\n\n### 三、问题与风险\n- 无\n\n### 四、后续计划\n- 无"
+            }
+            return nil
+        }
+        let service = AIService(secrets: { secrets.store($0) }, transport: transport, preferences: nil,
+                                opener: { print("DEMO open: \($0.absoluteString)"); fflush(stdout) })
+        service.select(provider: "zhipu")
+        service.keyInput = "demo-key"
+        service.saveKey()
+        service.clearMessage()
+        return service
+    }
+
+    /// 待办：内存存储并带几条示例，退出演示即丢弃；不读写真实的待办文件。
+    private static func demoTodo(_ ai: AIService) -> TodoPlugin {
+        let now = Date().timeIntervalSince1970
+        let groups = [TodoGroup(id: "work", name: "工作"), TodoGroup(id: "life", name: "生活")]
+        let items = [
+            TodoItem(id: "t1", group: "work", text: "整理本周的需求评审结论", done: false, created: now - 3_600, completed: nil),
+            TodoItem(id: "t2", group: "work", text: "回复设计稿走查意见", done: true, created: now - 7_200, completed: now - 1_800),
+            TodoItem(id: "t3", group: "work", text: "排查导出文件名缺少时间戳的问题", done: false, created: now - 90_000, completed: nil),
+            TodoItem(id: "t4", group: "life", text: "预约周末的体检", done: false, created: now - 10_000, completed: nil),
+        ]
+        let store = MemoryTodoStore(.data(TodoData(groups: groups, items: items, hideDone: false, doneLast: true)))
+        return TodoPlugin(store: store, ai: ai, copier: { text in
+            let board = NSPasteboard.general
+            board.clearContents()
+            return board.setString(text, forType: .string)
+        })
+    }
+
+    /// 最近使用的应用：写死的示例清单，不查询聚焦索引；点开只打印，不启动任何应用。
+    private static func demoApps() -> RecentApps {
+        let now = Date()
+        let names = ["邮件", "日历", "备忘录", "计算器", "终端", "系统设置", "预览", "文本编辑"]
+        let files = ["Mail", "Calendar", "Notes", "Calculator", "Utilities/Terminal", "System Settings", "Preview", "TextEdit"]
+        let list = names.enumerated().map { index, name in
+            LauncherApp(path: "/System/Applications/\(files[index]).app", name: name,
+                        bundleID: "com.example.demo.\(index)", lastUsed: now.addingTimeInterval(-Double(index) * 600))
+        }
+        let apps = RecentApps(catalog: FakeAppCatalog(list), launcher: { url, done in
+            print("DEMO open app: \(url.path)"); fflush(stdout)
+            done(true)
+        }, icons: { NSWorkspace.shared.icon(forFile: $0) }, preferences: nil, own: "local.claude-switcher.demo")
+        apps.setEnabled(true)
+        return apps
     }
 
     /// 本机 OCR：识别引擎与剪贴板是真实的，选项不保存到偏好。

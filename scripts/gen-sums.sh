@@ -12,6 +12,9 @@ shasum -a 256 \
     app/plugins/TinyPNGPlugin.swift \
     app/plugins/OCRPlugin.swift \
     app/plugins/JSONEditorPlugin.swift \
+    app/plugins/TodoPlugin.swift \
+    app/plugins/AIService.swift \
+    app/plugins/RecentApps.swift \
     assets/icon-2048.png \
     daemons/claude-bodyguard.sh \
     daemons/bodyguard-settings.py \

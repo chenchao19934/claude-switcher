@@ -12,7 +12,9 @@ import Security
 //   · 用户进入插件之前，插件不得读取凭据、访问钥匙串或发起网络请求；
 //   · 插件不得写客户端日志或诊断包，也不得影响 14 项检查、账号切换与更新流程；
 //   · 业务数据默认只放内存。确需跨次保留时，只写该插件在 Application Support 下的专属文件
-//     （仅本人可读写、有上限、界面内可删除），不得写进 ~/.claude-switcher，不得存凭据。
+//     （仅本人可读写、有上限、界面内可删除），不得写进 ~/.claude-switcher，不得存凭据；
+//   · 需要调用 AI 模型的插件一律经 AIService（全局配置）发请求，不自带服务商与密钥；
+//     只在用户点了生成之后调用，并在文档里写明发出去的内容。
 //
 // 新增插件：在 app/plugins/ 下新建一个 Swift 文件实现 SwitcherPlugin，
 // 并在 PluginHost.live() 中登记。构建脚本会编译该目录下的全部 Swift 文件。
@@ -34,6 +36,8 @@ protocol SwitcherPlugin: AnyObject {
     var badge: String? { get }
     /// 打开期间面板是否保持显示（切到其他应用时不自动收起），供需要从访达拖入文件的插件使用。
     var keepsPanelOpen: Bool { get }
+    /// 是否会调用全局 AI 模型；启用了这样的插件时首页出现「AI 模型」入口。
+    var usesAI: Bool { get }
     /// 由宿主设置；插件状态变化时调用，用于刷新首页徽标。
     var onChange: (() -> Void)? { get set }
     /// 首页搜索词是否应直达本插件（例如一个任务单号）。
@@ -52,6 +56,7 @@ protocol SwitcherPlugin: AnyObject {
 extension SwitcherPlugin {
     var badge: String? { nil }
     var keepsPanelOpen: Bool { false }
+    var usesAI: Bool { false }
     func claims(query: String) -> Bool { false }
     func submit(query: String) {}
     func deactivate() {}
@@ -70,17 +75,28 @@ final class PluginHost: ObservableObject {
     let exitRequests = PassthroughSubject<Void, Never>()
     /// 由快捷面板设置：首页为插件入口且当前不在首页时为 true，此时 Esc 先返回上一级。
     var escapeReturns = false
+    /// 插件共用的 AI 模型配置；没有接入时为 nil，面板不出现任何 AI 入口。
+    let ai: AIService?
+    /// 首页的「最近使用的应用」；没有接入时为 nil。默认关闭，由用户在插件管理页打开。
+    let apps: RecentApps?
+    /// 插件请求打开「AI 模型」页时发出，由快捷面板负责跳转。
+    let aiSettingsRequests = PassthroughSubject<Void, Never>()
     private let defaults: UserDefaults?
+    private var subscriptions: Set<AnyCancellable> = []
 
     /// defaults 为 nil 时不保存启用状态（测试与隔离演示使用）。
-    init(plugins: [SwitcherPlugin], defaults: UserDefaults?) {
+    init(plugins: [SwitcherPlugin], defaults: UserDefaults?, ai: AIService? = nil, apps: RecentApps? = nil) {
         self.plugins = plugins
         self.defaults = defaults
+        self.ai = ai
+        self.apps = apps
         let known = Set(plugins.map { $0.id })
         enabledIDs = Set(defaults?.stringArray(forKey: Self.enabledKey) ?? []).intersection(known)
         for plugin in plugins {
             plugin.onChange = { [weak self] in self?.objectWillChange.send() }
         }
+        ai?.onOpenSettings = { [weak self] in self?.aiSettingsRequests.send() }
+        apps?.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &subscriptions)
     }
 
     /// 不含任何插件的宿主：面板行为与接入插件框架前一致。
@@ -88,14 +104,18 @@ final class PluginHost: ObservableObject {
 
     /// 正式运行时的插件清单。新增插件在此登记。
     static func live() -> PluginHost {
-        PluginHost(plugins: [JiraPlugin.live(), TinyPNGPlugin.live(), OCRPlugin.live(), JSONEditorPlugin.live()],
-                   defaults: .standard)
+        let ai = AIService.live()
+        return PluginHost(plugins: [JiraPlugin.live(), TinyPNGPlugin.live(), OCRPlugin.live(), JSONEditorPlugin.live(),
+                                    TodoPlugin.live(ai: ai)],
+                          defaults: .standard, ai: ai, apps: RecentApps.live())
     }
 
     var enabled: [SwitcherPlugin] { plugins.filter { enabledIDs.contains($0.id) } }
     var active: SwitcherPlugin? { activeID.flatMap { plugin($0) } }
     /// 当前打开的插件要求面板保持显示。
     var keepsPanelOpen: Bool { active?.keepsPanelOpen ?? false }
+    /// 已启用的插件里有会调用 AI 模型的：首页显示「AI 模型」入口。
+    var showsAI: Bool { ai != nil && enabled.contains { $0.usesAI } }
 
     func plugin(_ id: String) -> SwitcherPlugin? { plugins.first { $0.id == id } }
     func isEnabled(_ id: String) -> Bool { enabledIDs.contains(id) }
@@ -139,6 +159,13 @@ final class PluginHost: ObservableObject {
 
     func submit() {
         active?.submit(query: query.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// 面板即将显示或回到首页时调用：首页为功能入口且用户打开了「最近使用的应用」时刷新清单，
+    /// 其余情况什么也不做（不查询、不读文件）。
+    func panelWillShow() {
+        guard !enabledIDs.isEmpty else { return }
+        apps?.refresh()
     }
 
     /// 面板收起或 App 退出前调用：让正在使用的插件保存需要保留的内容。没有插件打开时什么也不做。
@@ -254,7 +281,46 @@ struct PluginManagerView: View {
             ForEach(host.plugins.map { $0.id }, id: \.self) { id in
                 if let plugin = host.plugin(id) { row(plugin) }
             }
+            if host.apps != nil || host.ai != nil {
+                Text("首页与 AI").font(.system(size: 13, weight: .semibold)).foregroundColor(ClaudeTheme.ink)
+                    .padding(.top, 4)
+            }
+            if let apps = host.apps {
+                option(icon: "square.grid.2x2", title: "显示最近使用的应用",
+                       detail: "启用任一插件后，在首页列出最近使用的应用，并可按名称或拼音搜索后打开。应用清单来自系统的聚焦索引，只在本机内存中使用；Claude 桌面版不会出现在这里。") {
+                    Toggle("显示最近使用的应用", isOn: Binding(get: { apps.enabled }, set: { apps.setEnabled($0) }))
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                }
+            }
+            if let ai = host.ai {
+                option(icon: "sparkles", title: "AI 模型",
+                       detail: "插件共用的模型服务商、API Key 与各插件的调用规则。当前：\(ai.ready ? ai.summary : "尚未配置")") {
+                    Button("设置…") { ai.openSettings() }.controlSize(.small)
+                }
+            }
         }
+    }
+
+    private func option<Control: View>(icon: String, title: String, detail: String,
+                                       @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 17))
+                .foregroundColor(ClaudeTheme.ink)
+                .frame(width: 38, height: 38)
+                .background(ClaudeTheme.iconWell)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 13, weight: .medium)).foregroundColor(ClaudeTheme.ink)
+                Text(detail).font(.system(size: 11)).foregroundColor(ClaudeTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            control()
+        }
+        .padding(13).background(ClaudeTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(ClaudeTheme.cardBorder))
     }
 
     private func row(_ plugin: SwitcherPlugin) -> some View {

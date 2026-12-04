@@ -21,7 +21,7 @@ bash scripts/dev-macos.sh run
 
 `run` 每次从源码重新构建 `build/dev/MenuBarFixture` 和 `build/dev/ClaudeSwitcherDemo.app`，启动带「隔离演示」标题的原生快捷面板。它复用生产视图、菜单与模型，显式注入 `tests/fixtures/macos-dev-core.sh`，不调用已安装核心脚本。14 项结果都标注为假数据，其中 ASN 默认显示警告；这些结果不代表真实环境已经通过审计。
 
-可以调试菜单栏、窗口、A–D 模拟账号切换、代理客户端选择和检查设置。加上 `--plugins`（`bash scripts/dev-macos.sh run --plugins`）会启用全部四个插件，首页随之变为功能入口：Jira 与 TinyPNG 使用内存中的假服务与假凭据，不访问钥匙串、不联网；演示里的 TinyPNG 可拖入真实图片，但图片不离开本机，「压缩结果」与原图字节相同；OCR 使用真实的本机识别与系统剪贴板，选项不保存；JSON 编辑器的历史只在内存里并带几条示例，不读写真实的历史文件。不加该参数时演示不带任何插件，首页为原来的切换器页面。模拟状态只存储在 `build/dev/demo-state.json`；真实 Claude、账号目录、代理配置与系统服务不参与。更新检查只显示演示提示；诊断导出等未模拟命令会明确失败。
+可以调试菜单栏、窗口、A–D 模拟账号切换、代理客户端选择和检查设置。加上 `--plugins`（`bash scripts/dev-macos.sh run --plugins`）会启用全部五个插件，首页随之变为功能入口（并带上假的「AI 模型」服务与一份写死的「最近使用的应用」清单，不调用任何模型、不查询聚焦索引、不启动应用）：Jira 与 TinyPNG 使用内存中的假服务与假凭据，不访问钥匙串、不联网；演示里的 TinyPNG 可拖入真实图片，但图片不离开本机，「压缩结果」与原图字节相同；OCR 使用真实的本机识别与系统剪贴板，选项不保存；JSON 编辑器的历史只在内存里并带几条示例，不读写真实的历史文件。不加该参数时演示不带任何插件，首页为原来的切换器页面。模拟状态只存储在 `build/dev/demo-state.json`；真实 Claude、账号目录、代理配置与系统服务不参与。更新检查只显示演示提示；诊断导出等未模拟命令会明确失败。
 
 「后台保镖巡检」在演示中只修改假周期，不弹管理员授权、不调用 `launchctl`。正式构建仅调用系统目录中的 root 配置组件；缺失或权限不可信时显示安装提示，禁止回退为提权执行仓库／用户目录里的副本。后台周期配置不新增 14 项检查定时器。
 
@@ -68,6 +68,9 @@ bash scripts/dev-macos.sh package 0.0.0-dev
 | `app/plugins/TinyPNGPlugin.swift` | TinyPNG 插件：文件扫描、Tinify 官方 API 客户端、批量队列与界面 |
 | `app/plugins/OCRPlugin.swift` | OCR 文字识别插件：本机 Vision 识别、剪贴板自动识别、文字排版与界面 |
 | `app/plugins/JSONEditorPlugin.swift` | JSON 编辑器插件：解析与校验、格式化、路径过滤、历史存储与编辑器界面 |
+| `app/plugins/TodoPlugin.swift` | 待办插件：分组与任务、文件存储、AI 生成待办与 AI 总结的规则、解析与界面 |
+| `app/plugins/AIService.swift` | 插件共用的全局 AI 模型：服务商清单、钥匙串密钥、OpenAI 兼容与 Anthropic 两种协议的客户端、插件规则与「AI 模型」设置页 |
+| `app/plugins/RecentApps.swift` | 首页「最近使用的应用」：聚焦索引只读查询、拼音搜索、排除 Claude 桌面版与应用图标 |
 | `.claude/skills/switcher-plugin/` | 插件迁移与开发流程（主流程、uTools 对照、代码模板） |
 | `app/StatusWidget.swift` | WidgetKit 只读脱敏摘要与时间线 |
 | `core/claude-switch.sh` | 14 项审计、账号快照切换、修复、设置、更新与诊断 |
@@ -78,8 +81,8 @@ bash scripts/dev-macos.sh package 0.0.0-dev
 | `scripts/build-macos-widget.sh` | 小组件编译、团队签名及嵌入 |
 | `tests/MenuBarFixture.swift` | 隔离演示应用入口 |
 | `tests/MenuBarModelTests.swift` | Swift 模型隔离回归 |
-| `tests/PluginFixtures.swift` | 插件的假凭据存储、内存假 Jira 与假 Tinify、假 OCR 识别器与剪贴板、内存 JSON 历史（测试与演示共用） |
-| `tests/PluginModelTests.swift` | 插件框架与四个插件（Jira、TinyPNG、OCR、JSON 编辑器）隔离回归 |
+| `tests/PluginFixtures.swift` | 插件的假凭据存储、内存假 Jira 与假 Tinify、假 OCR 识别器与剪贴板、内存 JSON 历史、假模型服务与内存密钥、内存待办存储、假应用清单（测试与演示共用） |
+| `tests/PluginModelTests.swift` | 插件框架、全局 AI 模型、最近使用的应用与五个插件（Jira、TinyPNG、OCR、JSON 编辑器、待办）隔离回归 |
 
 `test` 等价于 `python3 -B -m unittest discover -s tests -v`。回归使用假脚本和隔离目录；现有套件也包含其他平台源码的静态检查，无需安装 Windows/Linux 环境。详细菜单栏手工验收见 [MENU-BAR-TESTING.md](../tests/MENU-BAR-TESTING.md)。
 

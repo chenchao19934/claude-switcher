@@ -1,11 +1,13 @@
-"""macOS plugin framework and plugin (Jira, TinyPNG, OCR, JSON editor) regression tests.
+"""macOS plugin framework, shared AI model service, recent-apps launcher and plugin
+(Jira, TinyPNG, OCR, JSON editor, Todo) regression tests.
 
 Only in-memory fakes from tests/PluginFixtures.swift are used: no Keychain access,
-no network, no real credentials and no core script. TinyPNG scenarios work on
-synthetic files inside an isolated temporary directory.
+no network, no real credentials, no Spotlight query, no app launch and no core script.
+TinyPNG scenarios work on synthetic files inside an isolated temporary directory.
 """
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -34,6 +36,12 @@ SCENARIOS = (
     "json_parse_format", "json_errors", "json_path", "json_convert", "json_idle_no_io",
     "json_edit_actions", "json_history_record", "json_history_open_remove", "json_history_limits",
     "json_file_store", "json_filter_copy", "json_host_flush",
+    "ai_endpoint_normalize", "ai_prompt", "ai_idle_no_io", "ai_key_save_remove", "ai_request_shape",
+    "ai_error_mapping", "ai_models_and_test", "ai_rules", "ai_stale_dropped", "host_ai_entry",
+    "todo_idle_no_io", "todo_tasks", "todo_groups", "todo_filters", "todo_limits_and_failures",
+    "todo_file_store", "todo_ai_parse", "todo_ai_generate", "todo_ai_summary",
+    "todo_ai_unconfigured_and_stale",
+    "apps_default_off", "apps_refresh_sort_match", "apps_open", "panel_apps_search",
 )
 
 
@@ -94,7 +102,8 @@ class PluginIsolationStaticTests(unittest.TestCase):
         main = (PROJECT / "app/main.swift").read_text(encoding="utf-8")
         self.assertEqual(main.count("plugins = .live()"), 1, "只有正式入口登记真实插件")
         for name in ("JiraPlugin", "TinyPNGPlugin", "TinyClient", "OCRPlugin", "VisionOCRRecognizer",
-                     "JSONEditorPlugin", "FileJSONHistoryStore"):
+                     "JSONEditorPlugin", "FileJSONHistoryStore", "TodoPlugin", "FileTodoStore", "TodoAI",
+                     "URLSessionAITransport", "SpotlightAppCatalog", "KeychainSecretStore"):
             self.assertNotIn(name, main, f"宿主界面不得直接依赖具体插件：{name}")
         self.assertIn("plugins: PluginHost = .none()", main, "测试与隔离入口默认不带插件")
 
@@ -119,6 +128,58 @@ class PluginIsolationStaticTests(unittest.TestCase):
         self.assertNotIn(".claude-switcher", source, "历史不得写进核心脚本与账号所在的目录")
         core = (PROJECT / "core/claude-switch.sh").read_text(encoding="utf-8")
         self.assertNotIn("plugins/json", core, "诊断导出与客户端日志不得收集 JSON 历史")
+
+    def test_ai_service_only_uses_documented_channels(self):
+        source = (PROJECT / "app/plugins/AIService.swift").read_text(encoding="utf-8")
+        self.assertIn('static let keychainService = "local.claude-switcher.ai"', source, "密钥只进钥匙串")
+        self.assertIn("completionHandler(nil)", source, "必须拒绝重定向，密钥不得被带到其他主机")
+        self.assertIn("URLSessionConfiguration.ephemeral", source)
+        self.assertIn("configuration.httpCookieStorage = nil", source)
+        for forbidden in ("X-Forwarded-For", "X-Real-IP", "Referer", "User-Agent", "Origin\"",
+                          "WKWebView", "JavaScriptCore", "JSContext", "NSAppleScript"):
+            self.assertNotIn(forbidden, source, f"AI 调用不得伪造来源或加载运行时代码：{forbidden}")
+        plain = re.findall(r"http://[^\s\"）]+", source)
+        self.assertTrue(plain, "应包含本机模型的回环地址")
+        for address in plain:
+            self.assertTrue(address.startswith("http://127.0.0.1"), f"除本机回环地址外一律 https：{address}")
+        hosts = re.findall(r'baseURL: "(https?://[^"]+)"', source)
+        self.assertGreaterEqual(len(hosts), 10, "应内置主流服务商")
+        self.assertEqual(len([host for host in hosts if not host.startswith("https://")]), 1, "只有本机模型使用 http")
+
+    def test_ai_plugins_call_models_only_through_the_shared_service(self):
+        """Plugins never carry their own provider, key or transport."""
+        for path in sorted((PROJECT / "app/plugins").glob("*Plugin.swift")):
+            source = path.read_text(encoding="utf-8")
+            if "usesAI = true" not in source:
+                continue
+            for forbidden in ("URLSession", "URLRequest", "KeychainSecretStore", "api_key", "Authorization",
+                              "chat/completions", "v1/messages"):
+                self.assertNotIn(forbidden, source, f"{path.name} 必须经全局 AI 模型配置调用：{forbidden}")
+            self.assertIn("ai.complete(rule:", source, f"{path.name} 应按登记的规则调用")
+        todo = (PROJECT / "app/plugins/TodoPlugin.swift").read_text(encoding="utf-8")
+        self.assertIn("let usesAI = true", todo)
+
+    def test_todo_data_stays_in_its_own_private_directory(self):
+        source = (PROJECT / "app/plugins/TodoPlugin.swift").read_text(encoding="utf-8")
+        self.assertIn('"claude-switcher/plugins/todo/todos.json"', source)
+        self.assertIn("0o600", source, "待办文件必须仅本人可读写")
+        self.assertIn("0o700", source, "待办目录必须仅本人可访问")
+        self.assertNotIn(".claude-switcher", source, "待办不得写进核心脚本与账号所在的目录")
+        core = (PROJECT / "core/claude-switch.sh").read_text(encoding="utf-8")
+        self.assertNotIn("plugins/todo", core, "诊断导出与客户端日志不得收集待办")
+        self.assertNotIn("local.claude-switcher.ai", core, "核心脚本不得接触 AI 模型的钥匙串条目")
+
+    def test_recent_apps_stay_read_only_and_never_list_claude(self):
+        source = (PROJECT / "app/plugins/RecentApps.swift").read_text(encoding="utf-8")
+        self.assertIn('bundle.hasPrefix("com.anthropic.")', source, "Claude 桌面版只能经切换器的安检启动")
+        self.assertIn('file == "claude"', source)
+        self.assertIn("?? false", source, "最近使用的应用必须默认关闭")
+        for forbidden in ("URLSession", "URLRequest", "createFile", "write(to", "removeItem", "FileHandle",
+                          "NSAppleScript", "open -a"):
+            self.assertNotIn(forbidden, source, f"应用清单只读、不联网、不写文件：{forbidden}")
+        main = (PROJECT / "app/main.swift").read_text(encoding="utf-8")
+        self.assertIn("guard launcher, let apps = plugins.apps, apps.enabled else { return nil }", main,
+                      "没有启用插件或用户未打开时，首页不得出现应用")
 
     def test_build_entry_points_compile_plugin_directory(self):
         expectations = {

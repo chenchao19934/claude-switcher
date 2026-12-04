@@ -1696,6 +1696,8 @@ private enum QuickPanelPage: String {
     case about = "安全防护"
     case plugin = "插件"
     case plugins = "插件管理"
+    /// 插件共用的 AI 模型配置（服务商、密钥与各插件的调用规则）。
+    case models = "AI 模型"
 }
 
 private enum QuickPanelAction: String, CaseIterable {
@@ -1746,6 +1748,8 @@ struct QuickPanelView: View {
     @State private var root = QuickPanelPage.home
     @State private var query = ""
     @State private var copied = false
+    /// 从某个插件里打开「AI 模型」页时记住它，返回时回到该插件。
+    @State private var returnPlugin: String?
     @FocusState private var searchFocused: Bool
     @FocusState private var pluginSearchFocused: Bool
 
@@ -1829,6 +1833,7 @@ struct QuickPanelView: View {
         .onReceive(plugins.exitRequests) { _ in
             if plugins.active != nil { show(.home) } else { back() }
         }
+        .onReceive(plugins.aiSettingsRequests) { _ in showModels() }
         .onExitCommand { back() }
     }
 
@@ -1837,6 +1842,11 @@ struct QuickPanelView: View {
         switch page {
         case .home: onDismiss()
         case .switcher: show(.home)
+        case .models:
+            if let id = returnPlugin, let plugin = plugins.plugin(id), plugins.isEnabled(id) {
+                returnPlugin = nil
+                open(plugin)
+            } else { show(.home) }
         default: show(root == .switcher && launcher ? .switcher : .home)
         }
     }
@@ -1876,7 +1886,8 @@ struct QuickPanelView: View {
                 .accessibilityLabel(page != .switcher && root == .switcher && launcher ? "返回 Claude 切换器" : "返回快捷面板")
             }
             if page == .home {
-                TextField(launcher ? "搜索插件、账号或操作…" : "搜索账号、检查或操作…", text: $query)
+                TextField(launcher ? (recentApps == nil ? "搜索插件、账号或操作…" : "搜索插件、应用、账号或操作…")
+                                   : "搜索账号、检查或操作…", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 23, weight: .regular))
                     .focused($searchFocused)
@@ -2003,13 +2014,24 @@ struct QuickPanelView: View {
         VStack(alignment: .leading, spacing: 22) {
             if term.isEmpty {
                 tileGrid { switcherTile; pluginTiles }
+                if let apps = recentApps {
+                    PluginMessageBar(text: apps.message, isError: true)
+                    if !apps.recent.isEmpty {
+                        sectionHeading("最近使用", detail: "")
+                        appTiles(apps.recent)
+                    }
+                }
             } else {
-                if matchesSwitcher || !matchingPlugins.isEmpty || matchesPluginManager {
+                if matchesSwitcher || !matchingPlugins.isEmpty || matchesPluginManager || matchesModels {
                     sectionHeading("匹配功能", detail: "")
                     tileGrid {
                         if matchesSwitcher { switcherTile }
                         pluginTiles
                     }
+                }
+                if !matchingApps.isEmpty {
+                    sectionHeading("匹配应用", detail: "")
+                    appTiles(matchingApps)
                 }
                 if !matchingAccounts.isEmpty {
                     sectionHeading("切换账号", detail: "每次切换前重新完成安全检查")
@@ -2025,7 +2047,8 @@ struct QuickPanelView: View {
                     sectionHeading("匹配检查", detail: "\(matchingChecks.count) 项")
                     checksGrid(matchingChecks)
                 }
-                if !matchesSwitcher && matchingPlugins.isEmpty && !matchesPluginManager && matchingAccounts.isEmpty
+                if !matchesSwitcher && matchingPlugins.isEmpty && !matchesPluginManager && !matchesModels
+                    && matchingApps.isEmpty && matchingAccounts.isEmpty
                     && matchingActions.isEmpty && matchingChecks.isEmpty {
                     noResults("试试插件名、账号 A、DNS 或设置")
                 }
@@ -2065,9 +2088,50 @@ struct QuickPanelView: View {
                 PanelTile(title: plugin.title, icon: plugin.icon, badge: plugin.badge) { open(plugin) }
             }
         }
+        if matchesModels {
+            PanelTile(title: "AI 模型", icon: "sparkles") { showModels() }
+        }
         if matchesPluginManager {
             PanelTile(title: "管理插件", icon: "puzzlepiece.extension") { show(.plugins) }
         }
+    }
+
+    /// 「AI 模型」入口：只在启用了会调用 AI 模型的插件时出现。
+    private var matchesModels: Bool {
+        guard plugins.showsAI else { return false }
+        return term.isEmpty || "AI 模型 大模型 模型配置 API Key 密钥 提示词 model llm".localizedCaseInsensitiveContains(term)
+    }
+
+    private func showModels() {
+        guard plugins.ai != nil, !guardSettings.isApplying else { return }
+        let from = page == .plugin ? plugins.activeID : nil
+        show(.models)
+        returnPlugin = from
+    }
+
+    // MARK: 最近使用的应用（首页为功能入口且用户已在插件管理页打开时）
+
+    private var recentApps: RecentApps? {
+        guard launcher, let apps = plugins.apps, apps.enabled else { return nil }
+        return apps
+    }
+    private var matchingApps: [LauncherApp] { recentApps?.matching(term) ?? [] }
+
+    @ViewBuilder private func appTiles(_ list: [LauncherApp]) -> some View {
+        if let apps = recentApps {
+            tileGrid {
+                ForEach(list) { app in
+                    AppTile(title: app.name, image: apps.icon(for: app)) { openApp(app) }
+                }
+            }
+        }
+    }
+
+    /// 打开应用后收起面板，与启动器的习惯一致。
+    private func openApp(_ app: LauncherApp) {
+        guard !guardSettings.isApplying, let apps = recentApps else { return }
+        apps.open(app)
+        onDismiss()
     }
 
     private func open(_ plugin: SwitcherPlugin, query: String = "") {
@@ -2223,12 +2287,15 @@ struct QuickPanelView: View {
             // 插件认领的输入（如任务单号）带入插件；按名称或关键词命中时不带入。
             open(plugin, query: plugin.claims(query: term) ? term : "")
         }
+        else if let app = recentApps?.matching(term).first { openApp(app) }
         else if !checksMatching(term).isEmpty { show(.checks) }
+        else if matchesModels { showModels() }
         else if matchesPluginManager { show(.plugins) }
     }
 
     private func show(_ destination: QuickPanelPage) {
         if destination != .plugin { plugins.close() }
+        returnPlugin = nil
         // 从首页或「Claude 切换器」进入子页面时记住来处。
         if destination == .home || destination == .switcher { root = .home }
         else if page == .home || page == .switcher { root = page }
@@ -2239,6 +2306,8 @@ struct QuickPanelView: View {
         if launcher {
             // 首页不触发检查；用户进入「Claude 切换器」或查看检查项时才检查环境。
             if destination == .switcher || destination == .checks { vm.auditIfStale() }
+            // 用户没有打开「最近使用的应用」时什么也不做。
+            if destination == .home { plugins.panelWillShow() }
         } else if destination == .home {
             vm.auditIfIdle()
         }
@@ -2247,7 +2316,7 @@ struct QuickPanelView: View {
     private func consumeNavigationRequest() {
         if vm.showSwitcherRequest {
             vm.showSwitcherRequest = false
-            if launcher && (page == .home || page == .plugin || page == .plugins) { show(.switcher) }
+            if launcher && (page == .home || page == .plugin || page == .plugins || page == .models) { show(.switcher) }
         }
         if vm.showSettingsSheet {
             vm.showSettingsSheet = false
@@ -2323,6 +2392,8 @@ struct QuickPanelView: View {
             PluginManagerView(host: plugins) { id in
                 if let plugin = plugins.plugin(id) { open(plugin) }
             }
+        case .models:
+            if let ai = plugins.ai { AISettingsView(service: ai) }
         }
     }
 
@@ -3286,6 +3357,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     func showMainWindow() {
         vm.prepareToShow()
         vm.refreshAccountStatus()
+        plugins.panelWillShow()
         if mainWindow == nil {
             let panel = QuickAccessPanel(contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),
                 styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)

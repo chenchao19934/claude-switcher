@@ -198,7 +198,7 @@ chmod +x "$KIT_ROOT/installer/安装.command" "$KIT_ROOT/installer/卸载.comman
 for ITEM in \
     README.md README.en.md AGENTS.md SECURITY.md LICENSE SHA256SUMS VERSION \
     core/claude-switch.sh core/stun-probe.py core/desktop-update.py daemons/claude-bodyguard.sh daemons/bodyguard-settings.py installer/安装.command \
-    app/main.swift app/plugins/PluginHost.swift app/plugins/JiraPlugin.swift app/plugins/TinyPNGPlugin.swift app/plugins/OCRPlugin.swift app/plugins/JSONEditorPlugin.swift assets/icon-2048.png docs/MACOS-UPDATES.md docs/screenshot.png docs/images/macos-background-polling.png; do
+    app/main.swift app/plugins/PluginHost.swift app/plugins/JiraPlugin.swift app/plugins/TinyPNGPlugin.swift app/plugins/OCRPlugin.swift app/plugins/JSONEditorPlugin.swift app/plugins/TodoPlugin.swift app/plugins/AIService.swift app/plugins/RecentApps.swift assets/icon-2048.png docs/MACOS-UPDATES.md docs/screenshot.png docs/images/macos-background-polling.png; do
     if [ ! -e "$KIT_ROOT/$ITEM" ]; then
         echo "✗ installer kit 缺少 $ITEM" >&2
         exit 1

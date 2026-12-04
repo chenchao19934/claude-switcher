@@ -219,12 +219,18 @@ Mac 开发环境、隔离界面启动与应用打包见 [macOS 开发指南](doc
 
 快捷面板支持 uTools 式的内置插件：启用后首页变为功能入口，「Claude 切换器」与各插件并列为图标，点击在同一面板内进入，`Esc` 返回。此时打开首页不再立即做 14 项检查，点进「Claude 切换器」才检查；后台每 10 秒的状态监测不变，启动 Claude 与切换账号仍各自重新完成严格安检。插件默认全部停用，停用时面板与原来完全一致（启动即检查）；插件接触不到核心脚本、账号存档与 14 项检查，进入之前不读凭据、不访问文件、不联网。
 
-目前有四个插件，在「检查设置 → 管理插件…」中启用，详见 [插件说明](docs/PLUGINS.md)：
+目前有五个插件，在「检查设置 → 管理插件…」中启用，详见 [插件说明](docs/PLUGINS.md)：
 
 - **Jira 任务**：查看分配给你的任务与 Bug、按状态筛选、直接流转状态。使用 Atlassian 邮箱 + API Token 连接，Token 只保存在本机钥匙串。
 - **TinyPNG**：拖入图片或文件夹批量压缩 PNG / JPG / WebP，可复制结果或覆盖原图。迁移自同名 uTools 插件，但只使用 Tinify 官方 API（需自备免费 API Key），图片仅在你添加后上传到 `api.tinify.com`。
 - **OCR 文字识别**：识别图片中的文字，进入插件时自动识别剪贴板里的图片（如 `⌃⇧⌘4` 的截图）。使用系统自带的 Vision 框架在本机完成，图片不上传，不需要 Key，没有次数限制。
 - **JSON 编辑器**：格式化、校验（定位到出错的行列）、压缩、键排序、转义与按路径过滤；左侧保留历史，离开插件、面板收起或退出 App 时自动记录。全部在本机处理；历史以明文保存在 `~/Library/Application Support/claude-switcher/plugins/json/history.json`（仅本人可读写），可在侧边栏逐条删除或清空。
+- **待办**：按分组记录待办事项，可勾选、编辑、移动、隐藏已完成。可以让 AI 把一段文字拆成待办，或根据待办生成日报、周报、月报。待办以明文保存在 `~/Library/Application Support/claude-switcher/plugins/todo/todos.json`（仅本人可读写）；只有点了生成才调用模型。
+
+另有两项可选功能，同在「管理插件」页设置：
+
+- **AI 模型（插件共用）**：需要调用 AI 的插件共用一份全局配置，选一次服务商、保存一次 API Key 即可；每个插件的调用规则（系统提示词与输出模板）可以在这里修改。内置智谱 GLM、硅基流动、DeepSeek、通义千问、Kimi、豆包、OpenAI、Claude、Gemini、Groq、OpenRouter、xAI 与本机 Ollama，也可以填写任意 OpenAI 兼容或 Anthropic 兼容的地址。没有不需要 Key 的正规免费接口：想免费使用，可以申请智谱 GLM Flash、Gemini、Groq、OpenRouter `:free` 等带免费额度的 Key，或在本机运行 Ollama。Key 只保存在钥匙串；除本机模型外，内容会发送给所选服务商。
+- **最近使用的应用**（默认关闭）：像 uTools 一样在首页列出最近使用的应用，并可按名称或拼音搜索后打开。清单来自系统的聚焦索引，只读、不联网；Claude 桌面版不会出现在这里，它只能从「Claude 切换器」启动。
 
 不能直接安装 uTools 等第三方插件：它们依赖 Electron 与 Node.js，且等于运行外部代码。需要时按 `.claude/skills/switcher-plugin/` 的流程原生迁移。
 
@@ -484,7 +490,7 @@ WEBRTC_POLICY=proxy ~/.local/bin/claude-switch.sh fix
 ```
 ├── app/
 │   ├── main.swift          # SwiftUI 快捷面板、菜单栏与自定义快捷键
-│   ├── plugins/            # 可选插件(默认停用): 插件框架 + Jira 任务 + TinyPNG + OCR + JSON 编辑器
+│   ├── plugins/            # 可选插件(默认停用): 插件框架 + Jira 任务 + TinyPNG + OCR + JSON 编辑器 + 待办; 全局 AI 模型; 最近使用的应用
 │   └── StatusWidget.swift  # WidgetKit 状态小组件（需团队签名）
 ├── core/
 │   ├── claude-switch.sh    # 核心逻辑:审计/切换/修复
