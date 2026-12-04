@@ -3337,7 +3337,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     func handleShortcutPress(timestamp: TimeInterval, isRepeat: Bool = false) {
         guard !preferences.isRecordingShortcut, NSApplication.shared.modalWindow == nil,
               mainWindow?.attachedSheet == nil,
-              !(mainWindow?.childWindows?.contains(where: { $0.isVisible }) ?? false),
+              !hasProtectingChild,
               shortcutPressGate.accepts(timestamp: timestamp, isRepeat: isRepeat) else { return }
         togglePanel()
     }
@@ -3392,7 +3392,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         guard !plugins.keepsPanelOpen else { return false }
         guard !vm.isBusy, !vm.settingsBusy, !guardSettings.isBusy, !preferences.isRecordingShortcut,
               NSApplication.shared.modalWindow == nil, mainWindow?.attachedSheet == nil else { return false }
-        return !(mainWindow?.childWindows?.contains(where: { $0.isVisible }) ?? false)
+        return !hasProtectingChild
+    }
+
+    /// 系统输入法在输入框旁显示的指示窗（切换输入法、大写锁定时的提示）会作为可见子窗口挂在面板上。
+    /// 它不是面板自己弹出的内容；把它算进去，搜索框一获得焦点面板就不再失焦收起，快捷键也会失效。
+    static func isInputMethodBundle(_ identifier: String?) -> Bool {
+        identifier?.hasPrefix("com.apple.TextInputUI") ?? false
+    }
+
+    /// 面板自己弹出的可见子窗口（选择器、弹出层等）才保护面板。
+    static func protectsPanel(_ child: NSWindow) -> Bool {
+        child.isVisible && !isInputMethodBundle(Bundle(for: type(of: child)).bundleIdentifier)
+    }
+
+    private var hasProtectingChild: Bool {
+        mainWindow?.childWindows?.contains(where: AppDelegate.protectsPanel) ?? false
     }
 
     func dismissOnDeactivation() {

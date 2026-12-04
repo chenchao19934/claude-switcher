@@ -516,6 +516,43 @@ struct MenuBarModelTests {
                 try spin { parent.attachedSheet == nil }
                 try expect(delegate.canAutoDismiss, "子窗口与 sheet 关闭后应恢复自动收起")
                 delegate.hidePanel()
+            case "panel_input_method_child":
+                try expect(AppDelegate.isInputMethodBundle("com.apple.TextInputUIMac")
+                           && AppDelegate.isInputMethodBundle("com.apple.TextInputUI"), "系统输入法指示窗所在框架应被识别")
+                try expect(!AppDelegate.isInputMethodBundle("com.apple.AppKit") && !AppDelegate.isInputMethodBundle(nil)
+                           && !AppDelegate.isInputMethodBundle(""), "AppKit 与来源不明的子窗口仍须保护面板")
+                let delegate = AppDelegate(vm: f.vm())
+                NSApplication.shared.setActivationPolicy(.accessory)
+                delegate.showMainWindow()
+                let parent = delegate.mainWindow!
+                try expect(delegate.canAutoDismiss, "面板显示后（含系统自动挂上的输入法指示窗）应可失焦收起")
+                // 系统在输入框获得焦点时才加载这个类；这里主动加载，没有该框架的系统跳过真实窗口部分。
+                _ = dlopen("/System/Library/PrivateFrameworks/TextInputUIMacHelper.framework/TextInputUIMacHelper", RTLD_NOW)
+                if let indicatorClass = NSClassFromString("TUINSWindow") as? NSWindow.Type {
+                    let indicator = indicatorClass.init(contentRect: NSRect(x: 0, y: 0, width: 40, height: 20),
+                                                        styleMask: .borderless, backing: .buffered, defer: false)
+                    parent.addChildWindow(indicator, ordered: .above)
+                    indicator.orderFront(nil)
+                    try expect(indicator.isVisible && !AppDelegate.protectsPanel(indicator), "输入法指示窗可见时不算面板自己的子窗口")
+                    try expect(delegate.canAutoDismiss, "输入法指示窗不能阻止失焦收起")
+                    let own = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 180, height: 80), styleMask: .titled, backing: .buffered, defer: false)
+                    parent.addChildWindow(own, ordered: .above)
+                    own.orderFront(nil)
+                    try expect(!delegate.canAutoDismiss, "同时存在面板自己的子窗口时仍须保护")
+                    delegate.handleShortcutPress(timestamp: 200)
+                    try expect(parent.isVisible, "面板自己的子窗口可见时快捷键不能收起面板")
+                    parent.removeChildWindow(own)
+                    own.orderOut(nil)
+                    delegate.handleShortcutPress(timestamp: 201)
+                    try expect(!parent.isVisible, "只剩输入法指示窗时快捷键应能收起面板")
+                    delegate.showMainWindow()
+                    delegate.dismissOnDeactivation()
+                    try expect(!parent.isVisible, "只剩输入法指示窗时失焦应收起面板")
+                    parent.removeChildWindow(indicator)
+                    indicator.orderOut(nil)
+                }
+                delegate.hidePanel()
+                try expect(f.calls.isEmpty, "子窗口判断不能执行核心命令")
             case "panel_busy_close":
                 try f.write("fix-delay", "0.2")
                 let vm = f.vm()
