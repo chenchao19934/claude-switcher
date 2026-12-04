@@ -63,6 +63,10 @@ final class FakeJiraTransport: JiraTransport {
     /// 返回非 nil 时替代默认应答。
     var override: ((Call) -> Result<JiraResponse, JiraFailure>?)?
     var truncated = false
+    /// 「最近查看」里的单号，最近查看的在前；应答按 maxResults 与 nextPageToken 分页。
+    var viewedKeys: [String] = []
+    /// 为 true 时，翻页应答把上一页的最后一条重复带回，用于验证去重。
+    var repeatsAcrossPages = false
     /// 为 true 时应答暂存，直到 flush()；用于验证过期回调被丢弃。
     var hold = false
     var delay: TimeInterval = 0
@@ -81,6 +85,14 @@ final class FakeJiraTransport: JiraTransport {
         Issue(key: "DEMO-77", summary: "支付回调偶发超时", type: "Bug", status: "开发中", category: "indeterminate",
               assigneeID: "acct-dev", assignee: "后端同学", reporterID: "acct-me"),
     ]
+
+    /// 已完成的历史任务：不在未完成列表里，只会出现在「最近查看」中。
+    static func history(_ count: Int) -> [Issue] {
+        (1...max(1, count)).map {
+            Issue(key: "HIST-\($0)", summary: "历史任务 \($0)", type: $0 % 5 == 0 ? "Bug" : "任务",
+                  status: "已完成", category: "done")
+        }
+    }
 
     var paths: [String] { calls.map { "\($0.method) \($0.path)" } }
 
@@ -112,6 +124,7 @@ final class FakeJiraTransport: JiraTransport {
         case ("GET", 4) where call.path == "/rest/api/3/myself":
             return json(200, ["accountId": accountID, "displayName": displayName])
         case ("POST", 5) where call.path == "/rest/api/3/search/jql":
+            if call.body["jql"] as? String == JiraClient.viewedJQL { return viewedPage(call) }
             let open = issues.filter { $0.category != "done" }
             return json(200, ["issues": open.map(encode), "isLast": !truncated])
         case ("GET", 5) where parts[3] == "issue":
@@ -135,6 +148,23 @@ final class FakeJiraTransport: JiraTransport {
         default:
             return missing
         }
+    }
+
+    private func viewedPage(_ call: Call) -> Result<JiraResponse, JiraFailure> {
+        let size = max(1, call.body["maxResults"] as? Int ?? 50)
+        var start = 0
+        if let token = call.body["nextPageToken"] as? String {
+            guard token.hasPrefix("page-"), let offset = Int(token.dropFirst(5)), offset <= viewedKeys.count else {
+                return json(400, ["errorMessages": ["The provided next page token is invalid or expired."]])
+            }
+            start = offset
+        }
+        let end = min(viewedKeys.count, start + size)
+        let from = repeatsAcrossPages ? max(0, start - 1) : start
+        let rows = viewedKeys[from..<end].compactMap { key in issues.first { $0.key == key } }
+        var object: [String: Any] = ["issues": rows.map(encode), "isLast": end >= viewedKeys.count]
+        if end < viewedKeys.count { object["nextPageToken"] = "page-\(end)" }
+        return json(200, object)
     }
 
     private struct Step {

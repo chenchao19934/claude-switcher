@@ -36,7 +36,7 @@ SCENARIOS = (
     "monitor_wake", "monitor_guard_application", "monitor_guard_late_sample",
     "snapshot_status_semantics", "snapshot_privacy",
     "deferred_start", "deferred_audit_queued", "deferred_monitor",
-    "launcher_startup", "launcher_classic_unchanged", "launcher_search",
+    "launcher_startup", "launcher_classic_unchanged", "launcher_search", "launcher_global_entries",
 )
 
 

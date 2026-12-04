@@ -673,6 +673,87 @@ struct PluginModelTests {
                 try expect(plugin.visible(query: "demo-101").map { $0.key } == ["DEMO-101"], "搜索应忽略当前筛选并忽略大小写")
                 try expect(plugin.visible(query: "超时").map { $0.key } == ["DEMO-77"], "应按标题搜索")
                 try expect(plugin.visible(query: "不存在的内容").isEmpty, "无匹配时返回空")
+            case "jira_viewed_paging":
+                let f = try JiraFixture()
+                f.transport.issues += FakeJiraTransport.history(44)
+                f.transport.viewedKeys = ["DEMO-101"] + (1...44).map { "HIST-\($0)" }
+                let plugin = try f.connected()
+                let searches = { f.transport.calls.filter { $0.path == "/rest/api/3/search/jql" } }
+                try expect(searches().count == 1 && plugin.viewed.isEmpty && plugin.countLabel(.viewed).isEmpty, "切到「最近查看」之前不读取，也不显示数量")
+                try expect(plugin.countLabel(.mine) == "4", "其他筛选的数量显示不变")
+                plugin.loadMoreViewed()
+                try expect(searches().count == 1 && !plugin.viewedLoading, "不在「最近查看」时滚动不触发读取")
+                plugin.filter = .viewed
+                try expect(plugin.viewedLoading && plugin.visible(query: "").isEmpty, "切到「最近查看」时开始读取第一页")
+                try spin { !plugin.viewedLoading }
+                try expect(plugin.viewed.count == 20 && plugin.viewedHasMore && plugin.count(.viewed) == 20 && plugin.countLabel(.viewed) == "20+", "第一页 20 条，还有下一页时数量带 +")
+                let first = searches()[1]
+                try expect(first.method == "POST" && first.body["jql"] as? String == JiraClient.viewedJQL
+                           && first.body["maxResults"] as? Int == JiraClient.viewedPageSize && first.body["nextPageToken"] == nil
+                           && first.body["fields"] as? [String] == JiraClient.fields, "第一页用「最近查看」的 JQL、每页 20 条、不带翻页令牌")
+                try expect(JiraClient.viewedJQL.contains("issueHistory()") && JiraClient.viewedJQL.contains("lastViewed DESC"), "按 Jira 的最近查看记录、最近的在前")
+                try expect(Array(plugin.visible(query: "").prefix(2)).map { $0.key } == ["DEMO-101", "HIST-1"] && plugin.viewed[1].category == "done", "保持 Jira 返回的顺序，且不限于未完成的任务")
+                plugin.loadMoreViewed()
+                plugin.loadMoreViewed()
+                try expect(searches().count == 3 && plugin.viewedLoading, "读取中再次滚动到末尾不重复请求")
+                try spin { !plugin.viewedLoading }
+                try expect(plugin.viewed.count == 40 && plugin.viewedHasMore && searches()[2].body["nextPageToken"] as? String == "page-20", "下一页带上一页返回的令牌，并追加在后面")
+                plugin.loadMoreViewed()
+                try spin { !plugin.viewedLoading }
+                try expect(plugin.viewed.count == 45 && !plugin.viewedHasMore && plugin.countLabel(.viewed) == "45", "读完最后一页后不再有下一页")
+                try expect(Set(plugin.viewed.map { $0.key }).count == 45 && plugin.viewed.last?.key == "HIST-44", "各页不重不漏")
+                plugin.loadMoreViewed()
+                try expect(searches().count == 4 && !plugin.viewedLoading, "没有下一页时不再请求")
+                plugin.filter = .mine
+                try expect(plugin.visible(query: "历史任务 44").map { $0.key } == ["HIST-44"], "搜索应覆盖已读取的最近查看")
+                try expect(plugin.visible(query: "demo-101").map { $0.key } == ["DEMO-101"], "两处都有的任务只出现一次")
+                plugin.filter = .viewed
+                try expect(searches().count == 4 && plugin.viewed.count == 45, "一分钟内切回不重新读取")
+                plugin.filter = .mine
+                f.clock = f.clock.addingTimeInterval(61)
+                plugin.filter = .viewed
+                try spin { !plugin.viewedLoading }
+                try expect(searches().count == 5 && searches()[4].body["nextPageToken"] == nil && plugin.viewed.count == 20 && plugin.viewedHasMore, "超过一分钟后从第一页重读")
+                try expect(plugin.badge == "2" && plugin.issues.count == 5, "最近查看不影响未完成任务与徽标")
+            case "jira_viewed_failures":
+                let f = try JiraFixture()
+                f.transport.issues += FakeJiraTransport.history(30)
+                f.transport.viewedKeys = ["DEMO-98"] + (1...30).map { "HIST-\($0)" }
+                f.transport.repeatsAcrossPages = true
+                let plugin = try f.connected()
+                plugin.filter = .viewed
+                try spin { !plugin.viewedLoading }
+                f.transport.override = { call in
+                    call.body["nextPageToken"] != nil ? .success(JiraResponse(status: 503, body: Data())) : nil
+                }
+                plugin.loadMoreViewed()
+                try spin { !plugin.viewedLoading }
+                try expect(plugin.viewed.count == 20 && plugin.viewedHasMore && plugin.messageIsError
+                           && plugin.message == JiraFailure.server(503).message, "翻页失败时保留已读取的部分，并可重试")
+                f.transport.override = nil
+                plugin.loadMoreViewed()
+                try spin { !plugin.viewedLoading }
+                try expect(plugin.viewed.count == 31 && !plugin.viewedHasMore && !plugin.messageIsError, "重试成功后清除错误；翻页重复带回的任务按单号去重")
+                plugin.toggle("DEMO-98")
+                try spin { !plugin.transitionsLoading }
+                guard let start = plugin.transitions.first else { throw TestFailure(description: "缺少可用流转") }
+                plugin.perform(start, on: "DEMO-98")
+                try spin { !plugin.transitioning && !plugin.loading && plugin.viewed.first?.status == "开发中" }
+                try expect(plugin.viewed.count == 31 && plugin.viewed[0].key == "DEMO-98" && plugin.viewed[0].category == "indeterminate"
+                           && !plugin.viewedHasMore, "流转后只更新这一条，已读取的各页保留")
+                plugin.refresh()
+                try spin { !plugin.loading && !plugin.viewedLoading }
+                try expect(plugin.viewed.count == 20 && plugin.viewedHasMore, "刷新从第一页重读")
+                f.transport.hold = true
+                plugin.loadMoreViewed()
+                plugin.refresh()
+                f.transport.flush()
+                try expect(plugin.viewed.count == 20 && plugin.viewedHasMore && !plugin.viewedLoading, "重读期间到达的旧翻页应答被丢弃")
+                plugin.loadMoreViewed()
+                try expect(plugin.viewedLoading, "应再次开始读取下一页")
+                plugin.disconnect()
+                f.transport.flush()
+                try expect(plugin.viewed.isEmpty && !plugin.viewedLoading && !plugin.viewedHasMore && plugin.countLabel(.viewed).isEmpty, "断开后清空，并丢弃未完成的翻页应答")
             case "jira_lookup_by_key":
                 let f = try JiraFixture()
                 f.transport.issues.append(.init(key: "OPS-7", summary: "机房巡检", type: "任务", status: "已完成", category: "done",
@@ -2038,6 +2119,7 @@ struct PluginModelTests {
                 let cases: [(Int, Any, AIFailure)] = [
                     (401, ["error": ["message": "bad key"]], .unauthorized), (403, ["error": "forbidden"], .unauthorized),
                     (404, ["error": ["message": "no model"]], .notFound), (429, ["error": ["message": "slow down"]], .rateLimited),
+                    (402, ["error": ["message": "Insufficient Balance"]], .noBalance),
                     (503, ["message": "busy"], .server(503)),
                     (400, ["error": ["message": "bad\nrequest"]], .rejected(400, "bad request")),
                     (422, ["message": String(repeating: "长", count: 300)], .rejected(422, String(repeating: "长", count: 160) + "…")),
@@ -2048,6 +2130,7 @@ struct PluginModelTests {
                     try expect(try f.answer(service) == .failure(expected), "HTTP \(status) 应映射为 \(expected)")
                     try expect(!expected.message.isEmpty && !expected.message.contains("sk-synthetic"), "提示不得为空，也不得包含密钥")
                 }
+                try expect(AIFailure.noBalance.message.contains("余额不足") && AIFailure.noBalance.message.contains("充值"), "余额不足应说明原因与下一步")
                 f.transport.override = { _ in .success(AIResponse(status: 200, body: Data("<html>".utf8))) }
                 try expect(try f.answer(service) == .failure(.empty), "不是 JSON 的应答按没有内容处理")
                 f.transport.override = { _ in .failure(.transport("网络已断开")) }

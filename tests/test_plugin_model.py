@@ -23,7 +23,7 @@ SCENARIOS = (
     "jira_idle_no_io", "jira_connect_form_success", "jira_connect_form_validation",
     "jira_connect_unauthorized", "jira_connect_keychain_failure", "jira_restore_keychain",
     "jira_restore_offline_retry", "jira_restore_revoked", "jira_environment_source",
-    "jira_filters_and_badge", "jira_search_visible", "jira_lookup_by_key",
+    "jira_filters_and_badge", "jira_search_visible", "jira_viewed_paging", "jira_viewed_failures", "jira_lookup_by_key",
     "jira_transition_success", "jira_transition_rejected", "jira_disconnect_drops_stale",
     "jira_error_mapping", "jira_request_shape", "jira_open_browser",
     "host_keeps_panel_open",

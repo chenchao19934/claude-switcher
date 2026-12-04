@@ -197,6 +197,8 @@ enum AIFailure: Error, Equatable {
     case unauthorized
     case notFound
     case rateLimited
+    /// 服务商账户余额不足或尚未开通付费（HTTP 402）。
+    case noBalance
     case refused
     case tooLong
     case server(Int)
@@ -212,6 +214,7 @@ enum AIFailure: Error, Equatable {
         case .unauthorized: return "API Key 无效或没有权限，请检查后重新保存"
         case .notFound: return "模型名或接口地址不存在，请检查模型名，或用「获取模型列表」重新选择"
         case .rateLimited: return "请求过于频繁或额度已用完，请稍后再试"
+        case .noBalance: return "服务商账户余额不足：API Key 有效，但账户里没有可用额度。请到服务商控制台充值，或换一个服务商后重试"
         case .refused: return "模型拒绝了这次请求，请调整内容后重试"
         case .tooLong: return "内容过长（超过 \(AIClient.maxInputCharacters) 个字符），请删减后重试"
         case .server(let code): return "服务商暂时不可用（HTTP \(code)），请稍后重试"
@@ -334,6 +337,7 @@ struct AIClient {
         switch response.status {
         case 200...299: return nil
         case 401, 403: return .unauthorized
+        case 402: return .noBalance
         case 404: return .notFound
         case 429: return .rateLimited
         case 500...599: return .server(response.status)

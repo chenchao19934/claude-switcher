@@ -1735,6 +1735,12 @@ private enum QuickPanelAction: String, CaseIterable {
         case .update: return "版本 update version"
         }
     }
+
+    /// 「常用操作」里列出的操作。首页为功能入口时，「检查更新」是首页上的全局入口，
+    /// 不再列在「Claude 切换器」里；没有启用插件时首页就是切换器，保持原样。
+    static func listed(launcher: Bool) -> [QuickPanelAction] {
+        launcher ? allCases.filter { $0 != .update } : allCases
+    }
 }
 
 struct QuickPanelView: View {
@@ -1776,7 +1782,11 @@ struct QuickPanelView: View {
             return "账号 \(account) account \(account)".localizedCaseInsensitiveContains(term)
         }
     }
-    private var matchingActions: [QuickPanelAction] { actionsMatching(term) }
+    /// 列表里显示的操作；回车执行仍按 actionsMatching 匹配全部操作。
+    private var matchingActions: [QuickPanelAction] {
+        let listed = QuickPanelAction.listed(launcher: launcher)
+        return actionsMatching(term).filter { listed.contains($0) }
+    }
     private func actionsMatching(_ term: String) -> [QuickPanelAction] {
         QuickPanelAction.allCases.filter { term.isEmpty || ($0.title + " " + $0.keywords).localizedCaseInsensitiveContains(term) }
     }
@@ -2013,7 +2023,7 @@ struct QuickPanelView: View {
     private var launcherContent: some View {
         VStack(alignment: .leading, spacing: 22) {
             if term.isEmpty {
-                tileGrid { switcherTile; pluginTiles }
+                tileGrid { switcherTile; pluginTiles; updateTile }
                 if let apps = recentApps {
                     PluginMessageBar(text: apps.message, isError: true)
                     if !apps.recent.isEmpty {
@@ -2022,11 +2032,12 @@ struct QuickPanelView: View {
                     }
                 }
             } else {
-                if matchesSwitcher || !matchingPlugins.isEmpty || matchesPluginManager || matchesModels {
+                if matchesSwitcher || !matchingPlugins.isEmpty || matchesPluginManager || matchesModels || matchesUpdate {
                     sectionHeading("匹配功能", detail: "")
                     tileGrid {
                         if matchesSwitcher { switcherTile }
                         pluginTiles
+                        if matchesUpdate { updateTile }
                     }
                 }
                 if !matchingApps.isEmpty {
@@ -2048,7 +2059,7 @@ struct QuickPanelView: View {
                     checksGrid(matchingChecks)
                 }
                 if !matchesSwitcher && matchingPlugins.isEmpty && !matchesPluginManager && !matchesModels
-                    && matchingApps.isEmpty && matchingAccounts.isEmpty
+                    && !matchesUpdate && matchingApps.isEmpty && matchingAccounts.isEmpty
                     && matchingActions.isEmpty && matchingChecks.isEmpty {
                     noResults("试试插件名、账号 A、DNS 或设置")
                 }
@@ -2067,7 +2078,7 @@ struct QuickPanelView: View {
                 ForEach(VM.accountLetters, id: \.self) { account in accountButton(account) }
             }
             sectionHeading("常用操作", detail: "")
-            tileGrid { ForEach(QuickPanelAction.allCases, id: \.self) { action in actionButton(action) } }
+            tileGrid { ForEach(QuickPanelAction.listed(launcher: launcher), id: \.self) { action in actionButton(action) } }
             checksEntry
         }
     }
@@ -2096,10 +2107,28 @@ struct QuickPanelView: View {
         }
     }
 
+    /// 「检查更新」入口：首页为功能入口时是首页上的全局图标，与「管理插件」「AI 模型」并列。
+    /// 点了才检查；检查到新版本后图标带徽标。
+    private var matchesUpdate: Bool {
+        guard launcher else { return false }
+        let action = QuickPanelAction.update
+        return term.isEmpty || (action.title + " " + action.keywords).localizedCaseInsensitiveContains(term)
+    }
+    private var updateTile: some View {
+        PanelTile(title: QuickPanelAction.update.title, icon: QuickPanelAction.update.icon,
+                  badge: vm.updateAvailable ? "新" : nil) { perform(.update) }
+            .help(vm.updateAvailable ? "发现新版本，点击查看" : "检查 Claude 切换器的新版本")
+    }
+
     /// 「AI 模型」入口：只在启用了会调用 AI 模型的插件时出现。
     private var matchesModels: Bool {
         guard plugins.showsAI else { return false }
         return term.isEmpty || "AI 模型 大模型 模型配置 API Key 密钥 提示词 model llm".localizedCaseInsensitiveContains(term)
+    }
+
+    private func showPluginManager() {
+        guard !plugins.plugins.isEmpty, !guardSettings.isApplying else { return }
+        show(.plugins)
     }
 
     private func showModels() {
@@ -2276,6 +2305,11 @@ struct QuickPanelView: View {
         }
     }
 
+    /// 供回归测试核对：给定首页形态下「常用操作」列出的操作名称。
+    static func listedActionTitles(launcher: Bool) -> [String] {
+        QuickPanelAction.listed(launcher: launcher).map { $0.title }
+    }
+
     func performSearchResult(for query: String) {
         guard !guardSettings.isApplying else { return }
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2432,15 +2466,6 @@ struct QuickPanelView: View {
                 }
                 .labelsHidden().frame(width: 180).disabled(vm.isBusy || vm.isSwitchingClient)
             }
-            if !plugins.plugins.isEmpty {
-                HStack {
-                    Text("插件").font(.system(size: 12))
-                    Text(plugins.enabled.isEmpty ? "均未启用" : "已启用 \(plugins.enabled.count) 个")
-                        .font(.system(size: 11)).foregroundColor(ClaudeTheme.muted)
-                    Spacer()
-                    Button("管理插件…") { show(.plugins) }.controlSize(.small)
-                }
-            }
             if !vm.settingsMessage.isEmpty {
                 Text(vm.settingsMessage).font(.caption).foregroundColor(ClaudeTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2523,6 +2548,13 @@ struct QuickPanelView: View {
             Image(systemName: "lock.shield").font(.system(size: 10))
             Text("硬性安全项必须通过 · 灰色表示已跳过").font(.system(size: 10))
             Spacer()
+            // 插件管理是面板的全局入口；首页为功能入口时首页已有「管理插件」图标，这里不重复。
+            // 没有启用插件时，这是唯一常驻的入口。
+            if !plugins.plugins.isEmpty && page != .plugins && !(launcher && page == .home) {
+                Button("管理插件") { showPluginManager() }
+                    .buttonStyle(.plain).font(.system(size: 10))
+                    .help(plugins.enabled.isEmpty ? "启用插件后，首页变为功能入口" : "已启用 \(plugins.enabled.count) 个插件")
+            }
             Button("AI 配置") { show(.ai) }
                 .buttonStyle(.plain).font(.system(size: 10))
             Button { show(.about) } label: {

@@ -4,7 +4,7 @@ import Combine
 
 // MARK: - Jira 插件
 //
-// 通过 Jira Cloud REST API v3 查看分配给自己的任务与 Bug，并直接流转状态。
+// 通过 Jira Cloud REST API v3 查看分配给自己的任务与 Bug、最近查看过的任务，并直接流转状态。
 //
 // 隐私与安全边界：
 //   · API Token 只保存在本机钥匙串，或由用户自行管理的环境变量提供；不写入文件、日志或诊断包；
@@ -244,6 +244,7 @@ private struct JiraIssueDTO: Decodable {
 private struct JiraSearchDTO: Decodable {
     let issues: [JiraIssueDTO]
     let isLast: Bool?
+    let nextPageToken: String?
 }
 
 private struct JiraTransitionDTO: Decodable {
@@ -261,12 +262,17 @@ struct JiraIssuePage: Equatable {
     let issues: [JiraIssue]
     /// 结果超过一页，只取了最近更新的部分。
     let truncated: Bool
+    /// 读取下一页用的令牌；没有下一页时为 nil。
+    var next: String? = nil
 }
 
 struct JiraClient {
     static let fields = ["summary", "status", "issuetype", "priority", "assignee", "reporter", "updated"]
     static let openJQL = "(assignee = currentUser() OR reporter = currentUser()) AND statusCategory != Done ORDER BY updated DESC"
     static let pageSize = 100
+    /// Jira 自带的「最近查看」筛选器：当前账号查看过的任务，最近查看的在前。
+    static let viewedJQL = "issuekey in issueHistory() ORDER BY lastViewed DESC"
+    static let viewedPageSize = 20
 
     let credentials: JiraCredentials
     let transport: JiraTransport
@@ -281,10 +287,22 @@ struct JiraClient {
 
     /// 我负责或我报告、且尚未完成的任务，按最近更新排序。
     func openIssues(done: @escaping (Result<JiraIssuePage, JiraFailure>) -> Void) {
-        let body: [String: Any] = ["jql": Self.openJQL, "fields": Self.fields, "maxResults": Self.pageSize]
+        search(jql: Self.openJQL, size: Self.pageSize, after: nil, done: done)
+    }
+
+    /// 我最近查看过的任务，分页读取；token 为上一页返回的令牌，第一页传 nil。
+    func viewedIssues(after token: String?, done: @escaping (Result<JiraIssuePage, JiraFailure>) -> Void) {
+        search(jql: Self.viewedJQL, size: Self.viewedPageSize, after: token, done: done)
+    }
+
+    private func search(jql: String, size: Int, after token: String?,
+                        done: @escaping (Result<JiraIssuePage, JiraFailure>) -> Void) {
+        var body: [String: Any] = ["jql": jql, "fields": Self.fields, "maxResults": size]
+        if let token = token { body["nextPageToken"] = token }
         perform(request("POST", "/rest/api/3/search/jql", body: body), done: done) { data in
             guard let dto = try? JSONDecoder().decode(JiraSearchDTO.self, from: data) else { return nil }
-            return JiraIssuePage(issues: dto.issues.map { $0.issue }, truncated: dto.isLast == false)
+            let next = dto.isLast == true ? nil : dto.nextPageToken.flatMap { $0.isEmpty ? nil : $0 }
+            return JiraIssuePage(issues: dto.issues.map { $0.issue }, truncated: dto.isLast == false, next: next)
         }
     }
 
@@ -394,16 +412,20 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
         case todo = "待办"
         case bugs = "Bug"
         case reported = "我报告的"
+        /// Jira 的「最近查看」：单独分页读取，不限于未完成的任务。
+        case viewed = "最近查看"
 
         var id: String { rawValue }
     }
 
     static let sourceKey = "plugin.jira.source"
     static let staleAfter: TimeInterval = 60
+    /// 「最近查看」最多保留在内存里的条数。
+    static let maxViewed = 500
 
     let id = "jira"
     let title = "Jira 任务"
-    let summary = "查看分配给你的任务与 Bug，并直接流转状态"
+    let summary = "查看分配给你的任务、Bug 与最近查看的任务，并直接流转状态"
     let icon = "checklist"
     let keywords = "jira atlassian 任务 工单 需求 bug 缺陷 issue task"
     let searchPlaceholder = "筛选任务，或输入单号后回车查找…"
@@ -417,6 +439,11 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
     @Published private(set) var issues: [JiraIssue] = []
     @Published private(set) var truncated = false
     @Published private(set) var loading = false
+    /// 「最近查看」已读取的部分，按查看时间排序。
+    @Published private(set) var viewed: [JiraIssue] = []
+    @Published private(set) var viewedLoading = false
+    /// 「最近查看」还有下一页，滚动到末尾时继续读取。
+    @Published private(set) var viewedHasMore = false
     @Published private(set) var message = ""
     @Published private(set) var messageIsError = false
     @Published private(set) var expandedKey: String?
@@ -424,7 +451,9 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
     @Published private(set) var transitionsLoading = false
     @Published private(set) var transitioning = false
     @Published private(set) var lookedUp: JiraIssue?
-    @Published var filter: Filter = .mine
+    @Published var filter: Filter = .mine {
+        didSet { if filter == .viewed, oldValue != .viewed { loadViewedIfNeeded() } }
+    }
     @Published var siteInput = ""
     @Published var emailInput = ""
     @Published var tokenInput = ""
@@ -440,6 +469,9 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
     private var generation = 0
     private var reloadSerial = 0
     private var loadedAt: Date?
+    private var viewedNext: String?
+    private var viewedLoadedAt: Date?
+    private var viewedSerial = 0
     private var pendingLookup: String?
     private var subscription: AnyCancellable?
 
@@ -476,6 +508,7 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
         case .idle: restore()
         case .connected:
             if isStale { reload() }
+            loadViewedIfNeeded()
             runPendingLookup()
         case .disconnected, .connecting, .failed: break
         }
@@ -540,6 +573,11 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
         issues = []
         truncated = false
         loading = false
+        viewed = []
+        viewedLoading = false
+        viewedHasMore = false
+        viewedNext = nil
+        viewedLoadedAt = nil
         lookedUp = nil
         pendingLookup = nil
         loadedAt = nil
@@ -587,6 +625,7 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
                 self.tokenInput = ""
                 self.connection = .connected(user)
                 self.reload()
+                self.loadViewedIfNeeded()
                 self.runPendingLookup()
             }
         }
@@ -612,18 +651,28 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
         case .todo: return mine && issue.category == "new"
         case .bugs: return issue.isBug
         case .reported: return issue.reporterID != nil && issue.reporterID == accountID
+        case .viewed: return viewed.contains { $0.key == issue.key }
         }
     }
 
     func count(_ filter: Filter) -> Int {
-        issues.filter { matches($0, filter) }.count
+        filter == .viewed ? viewed.count : issues.filter { matches($0, filter) }.count
+    }
+
+    /// 筛选标签上的数量。「最近查看」读取之前不显示数量，还有下一页时带「+」。
+    func countLabel(_ filter: Filter) -> String {
+        guard filter == .viewed else { return String(count(filter)) }
+        guard viewedLoadedAt != nil else { return "" }
+        return "\(viewed.count)\(viewedHasMore ? "+" : "")"
     }
 
     /// 无搜索词时按当前筛选显示；有搜索词时在全部已加载任务中按单号与标题查找。
     func visible(query: String) -> [JiraIssue] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return issues.filter { matches($0, filter) } }
-        var rows = issues.filter { ($0.key + " " + $0.summary).localizedCaseInsensitiveContains(term) }
+        guard !term.isEmpty else { return filter == .viewed ? viewed : issues.filter { matches($0, filter) } }
+        let hit: (JiraIssue) -> Bool = { ($0.key + " " + $0.summary).localizedCaseInsensitiveContains(term) }
+        var rows = issues.filter(hit)
+        rows += viewed.filter { issue in hit(issue) && !rows.contains { $0.key == issue.key } }
         if let extra = lookedUp, JiraSite.issueKey(term) == extra.key, !rows.contains(where: { $0.key == extra.key }) {
             rows.insert(extra, at: 0)
         }
@@ -648,10 +697,71 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
                 self.loadedAt = self.now()
                 if self.messageIsError { self.setMessage("") }
                 if let key = self.expandedKey, self.lookedUp?.key != key,
-                   !page.issues.contains(where: { $0.key == key }) {
+                   !page.issues.contains(where: { $0.key == key }), !self.viewed.contains(where: { $0.key == key }) {
                     self.collapse()
                 }
             }
+        }
+    }
+
+    /// 刷新按钮：重读未完成的任务；正在看「最近查看」时从第一页重读，否则下次切过去时再读。
+    func refresh() {
+        reload()
+        if filter == .viewed { loadViewed(reset: true) } else { viewedLoadedAt = nil }
+    }
+
+    /// 首次切到「最近查看」，或上次读取已超过一分钟时，读取第一页。
+    private func loadViewedIfNeeded() {
+        guard filter == .viewed, !viewedLoading else { return }
+        if let loadedAt = viewedLoadedAt, now().timeIntervalSince(loadedAt) <= Self.staleAfter { return }
+        loadViewed(reset: true)
+    }
+
+    /// 列表滚动到末尾时调用：读取「最近查看」的下一页。
+    func loadMoreViewed() {
+        guard filter == .viewed, viewedHasMore, !viewedLoading else { return }
+        loadViewed(reset: false)
+    }
+
+    private func loadViewed(reset: Bool) {
+        guard let client = client, case .connected = connection else { return }
+        if !reset && viewedNext == nil { return }
+        viewedSerial += 1
+        let serial = viewedSerial
+        let token = generation
+        viewedLoading = true
+        client.viewedIssues(after: reset ? nil : viewedNext) { [weak self] result in
+            guard let self = self, self.generation == token, self.viewedSerial == serial else { return }
+            self.viewedLoading = false
+            switch result {
+            case .failure(let failure):
+                self.setMessage(failure.message, error: true)
+            case .success(let page):
+                // 翻页期间又查看了别的任务时，后面的页可能带回已有的任务，按单号去重。
+                var rows = reset ? [] : self.viewed
+                var seen = Set(rows.map { $0.key })
+                rows += page.issues.filter { seen.insert($0.key).inserted }
+                self.viewed = Array(rows.prefix(Self.maxViewed))
+                self.viewedNext = page.next
+                self.viewedHasMore = page.next != nil && rows.count < Self.maxViewed
+                if reset { self.viewedLoadedAt = self.now() }
+                if self.messageIsError { self.setMessage("") }
+                if reset, let key = self.expandedKey, self.lookedUp?.key != key,
+                   !self.issues.contains(where: { $0.key == key }), !self.viewed.contains(where: { $0.key == key }) {
+                    self.collapse()
+                }
+            }
+        }
+    }
+
+    /// 流转后只重读这一条，保留「最近查看」已经读取的各页。
+    private func refreshViewed(_ key: String) {
+        guard let client = client, viewed.contains(where: { $0.key == key }) else { return }
+        let token = generation
+        client.issue(key) { [weak self] result in
+            guard let self = self, self.generation == token, case .success(let issue) = result,
+                  let index = self.viewed.firstIndex(where: { $0.key == key }) else { return }
+            self.viewed[index] = issue
         }
     }
 
@@ -689,6 +799,7 @@ final class JiraPlugin: ObservableObject, SwitcherPlugin {
                 self.setMessage("\(key) 已流转为「\(target)」")
                 self.collapse()
                 if self.lookedUp?.key == key { self.refreshLookedUp(key) }
+                self.refreshViewed(key)
                 self.reload()
             }
         }
@@ -840,8 +951,10 @@ struct JiraPluginView: View {
             HStack(spacing: 7) {
                 ForEach(JiraPlugin.Filter.allCases) { filter in chip(filter, dimmed: searching) }
                 Spacer()
-                if plugin.loading { ProgressView().scaleEffect(0.6).frame(width: 16, height: 16) }
-                Button { plugin.reload() } label: {
+                if plugin.loading || (plugin.viewedLoading && plugin.viewed.isEmpty) {
+                    ProgressView().scaleEffect(0.6).frame(width: 16, height: 16)
+                }
+                Button { plugin.refresh() } label: {
                     Image(systemName: "arrow.clockwise").font(.system(size: 12))
                         .foregroundColor(ClaudeTheme.muted).frame(width: 24, height: 24)
                 }
@@ -849,14 +962,17 @@ struct JiraPluginView: View {
                 .help("刷新任务").accessibilityLabel("刷新任务")
             }
             messageBar
-            if rows.isEmpty {
+            let paging = plugin.filter == .viewed && !searching
+            if rows.isEmpty && !(paging && plugin.viewedHasMore) {
                 empty(searching: searching)
             } else {
                 LazyVStack(spacing: 8) {
                     ForEach(rows) { issue in row(issue) }
+                    // 滚动到这一行时读取下一页；每读完一页换一次标识，仍在可见范围内时继续读取。
+                    if paging && plugin.viewedHasMore { loadMoreRow.id(plugin.viewed.count) }
                 }
             }
-            if plugin.truncated {
+            if plugin.truncated && !paging {
                 Text("未完成的任务较多，仅显示最近更新的 \(JiraClient.pageSize) 条")
                     .font(.system(size: 10)).foregroundColor(ClaudeTheme.muted)
             }
@@ -872,6 +988,21 @@ struct JiraPluginView: View {
         }
     }
 
+    private var loadMoreRow: some View {
+        HStack(spacing: 8) {
+            if plugin.viewedLoading {
+                ProgressView().scaleEffect(0.55).frame(width: 14, height: 14)
+                Text("正在加载更多…")
+            } else {
+                Button("加载更多") { plugin.loadMoreViewed() }.buttonStyle(.plain)
+                    .help("读取更早查看过的任务")
+            }
+        }
+        .font(.system(size: 11)).foregroundColor(ClaudeTheme.muted)
+        .frame(maxWidth: .infinity).padding(.vertical, 8)
+        .onAppear { plugin.loadMoreViewed() }
+    }
+
     private func connectionLabel(_ user: JiraUser) -> String {
         let host = plugin.site.replacingOccurrences(of: "https://", with: "")
         let origin = plugin.source == .environment ? " · 环境变量" : ""
@@ -880,11 +1011,14 @@ struct JiraPluginView: View {
 
     private func chip(_ filter: JiraPlugin.Filter, dimmed: Bool) -> some View {
         let selected = plugin.filter == filter && !dimmed
+        let count = plugin.countLabel(filter)
         return Button { plugin.filter = filter; query = "" } label: {
             HStack(spacing: 5) {
                 Text(filter.rawValue)
-                Text("\(plugin.count(filter))").monospacedDigit()
-                    .foregroundColor(selected ? ClaudeTheme.accentDeep : ClaudeTheme.muted)
+                if !count.isEmpty {
+                    Text(count).monospacedDigit()
+                        .foregroundColor(selected ? ClaudeTheme.accentDeep : ClaudeTheme.muted)
+                }
             }
             .font(.system(size: 11, weight: selected ? .semibold : .regular))
             .foregroundColor(selected ? ClaudeTheme.accentDeep : ClaudeTheme.ink)
@@ -893,13 +1027,15 @@ struct JiraPluginView: View {
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(filter.rawValue)，\(plugin.count(filter)) 项")
+        .accessibilityLabel(count.isEmpty ? filter.rawValue : "\(filter.rawValue)，\(count) 项")
     }
 
     private func empty(searching: Bool) -> some View {
         VStack(spacing: 8) {
             Image(systemName: searching ? "magnifyingglass" : "checkmark.circle").font(.title2)
-            Text(searching ? "没有匹配的任务" : "这里没有未完成的任务").font(.callout)
+            Text(searching ? "没有匹配的任务"
+                 : plugin.filter != .viewed ? "这里没有未完成的任务"
+                 : plugin.viewedLoading ? "正在读取最近查看的任务…" : "还没有最近查看过的任务").font(.callout)
             if searching {
                 Text("输入完整单号后按回车，可查找不在列表中的任务").font(.caption)
             }

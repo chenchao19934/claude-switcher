@@ -26,6 +26,9 @@ final class FixtureDelegate: AppDelegate {
                                                               email: "demo@example.com", token: "demo"))
         let transport = FakeJiraTransport()
         transport.delay = 0.3
+        // 「最近查看」的演示数据：两条未完成的任务加 43 条已完成的历史任务，共三页。
+        transport.issues += FakeJiraTransport.history(43)
+        transport.viewedKeys = ["DEMO-101", "DEMO-90"] + (1...43).map { "HIST-\($0)" }
         let jira = JiraPlugin(store: store, transport: transport, environment: [:], preferences: nil,
                               opener: { print("DEMO open: \($0.absoluteString)"); fflush(stdout) })
         let ai = demoAI()

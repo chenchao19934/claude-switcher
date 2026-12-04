@@ -1391,6 +1391,23 @@ struct MenuBarModelTests {
                 plain.performSearchResult(for: "切换器")
                 pump(0.1)
                 try expect(f.calls.filter { $0 == "checkdetail" }.count == 1 && !vm.isBusy, "没有插件时不提供「Claude 切换器」入口")
+            case "launcher_global_entries":
+                let all = QuickPanelView.listedActionTitles(launcher: false)
+                let listed = QuickPanelView.listedActionTitles(launcher: true)
+                try expect(all.count == 6 && all.contains("检查更新"), "没有启用插件时常用操作保持原样")
+                try expect(listed == all.filter { $0 != "检查更新" }, "首页为功能入口时，「检查更新」不再列在切换器的常用操作里")
+                let vm = f.vm()
+                let view = QuickPanelView(vm: vm, onDismiss: {}, plugins: launcherHost())
+                vm.start(audit: false); try f.idle(vm)
+                view.performSearchResult(for: "检查更新")
+                try spin { f.updateCalls == ["check"] && !vm.checkingUpdate }
+                try expect(f.calls == ["status"] && vm.phase == .idle, "从首页检查更新只做只读的版本检查，不触发环境检查")
+                try expect(vm.updateAvailable && vm.updateVersion == "1.1.0", "检查到新版本后首页图标据此显示徽标")
+                let classicVM = f.vm()
+                let classic = QuickPanelView(vm: classicVM, onDismiss: {})
+                classic.performSearchResult(for: "检查更新")
+                try spin { f.updateCalls == ["check", "check"] && !classicVM.checkingUpdate }
+                try expect(classicVM.updateAvailable, "没有启用插件时搜索「检查更新」照常可用")
             default:
                 throw TestFailure(description: "未知测试场景：\(name)")
             }
