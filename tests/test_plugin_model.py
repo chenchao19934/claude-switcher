@@ -179,7 +179,18 @@ class PluginIsolationStaticTests(unittest.TestCase):
             self.assertNotIn(forbidden, source, f"应用清单只读、不联网、不写文件：{forbidden}")
         main = (PROJECT / "app/main.swift").read_text(encoding="utf-8")
         self.assertIn("guard launcher, let apps = plugins.apps, apps.enabled else { return nil }", main,
-                      "没有启用插件或用户未打开时，首页不得出现应用")
+                      "首页不是功能入口或用户未打开时，首页不得出现应用")
+
+    def test_home_is_the_launcher_by_default_and_shortcut_lives_on_update_page(self):
+        host = (PROJECT / "app/plugins/PluginHost.swift").read_text(encoding="utf-8")
+        self.assertIn("var launcher: Bool { !plugins.isEmpty }", host, "首页形态不得再取决于是否启用了插件")
+        main = (PROJECT / "app/main.swift").read_text(encoding="utf-8")
+        self.assertIn("private var launcher: Bool { plugins.launcher }", main)
+        self.assertIn("vm.start(audit: !plugins.launcher)", main, "首页为功能入口时启动不做 14 项检查")
+        update = main.index('detailIntro("检查新版本"')
+        self.assertIn("shortcutSettings", main[update:update + 600], "呼出快捷键的设置在「检查更新」页")
+        settings = main.index("private var settingsContent: some View")
+        self.assertNotIn("shortcutSettings", main[settings:settings + 3000], "「检查设置」里不再放呼出快捷键")
 
     def test_build_entry_points_compile_plugin_directory(self):
         expectations = {

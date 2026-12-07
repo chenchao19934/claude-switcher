@@ -16,12 +16,13 @@ final class FixtureDelegate: AppDelegate {
         super.init(vm: VM(core: fakeCore.path, updateCommand: ["/bin/bash", fakeUpdater.path]),
                    enableSystemIntegration: CommandLine.arguments.contains("--hotkey"),
                    guardSettings: .demo(core: CommandLine.arguments[1]),
-                   plugins: CommandLine.arguments.contains("--plugins") ? Self.demoPlugins() : .none())
+                   plugins: Self.demoPlugins(enabled: CommandLine.arguments.contains("--plugins")))
     }
 
     /// 假 Jira、假 TinyPNG、本机 OCR、JSON 编辑器与待办（配假模型服务）：内存数据与内存凭据，不访问钥匙串、不联网、不保存偏好。
     /// OCR 使用真实的本机识别与系统剪贴板（图片不离开本机）；JSON 历史只在内存里，不读写真实的历史文件。
-    private static func demoPlugins() -> PluginHost {
+    /// `enabled` 为假时插件全部停用、「最近使用的应用」关闭，即首次安装的样子：首页只有「Claude 切换器」「管理插件」「检查更新」。
+    private static func demoPlugins(enabled: Bool) -> PluginHost {
         let store = MemoryJiraCredentialStore(JiraCredentials(site: "https://demo.atlassian.net",
                                                               email: "demo@example.com", token: "demo"))
         let transport = FakeJiraTransport()
@@ -33,7 +34,8 @@ final class FixtureDelegate: AppDelegate {
                               opener: { print("DEMO open: \($0.absoluteString)"); fflush(stdout) })
         let ai = demoAI()
         let host = PluginHost(plugins: [jira, demoTinyPNG(), demoOCR(), demoJSON(), demoTodo(ai)], defaults: nil,
-                              ai: ai, apps: demoApps())
+                              ai: ai, apps: demoApps(enabled: enabled))
+        guard enabled else { return host }
         host.setEnabled(jira.id, true)
         host.setEnabled("tinypng", true)
         host.setEnabled("ocr", true)
@@ -84,7 +86,7 @@ final class FixtureDelegate: AppDelegate {
     }
 
     /// 最近使用的应用：写死的示例清单，不查询聚焦索引；点开只打印，不启动任何应用。
-    private static func demoApps() -> RecentApps {
+    private static func demoApps(enabled: Bool) -> RecentApps {
         let now = Date()
         let names = ["邮件", "日历", "备忘录", "计算器", "终端", "系统设置", "预览", "文本编辑"]
         let files = ["Mail", "Calendar", "Notes", "Calculator", "Utilities/Terminal", "System Settings", "Preview", "TextEdit"]
@@ -96,7 +98,7 @@ final class FixtureDelegate: AppDelegate {
             print("DEMO open app: \(url.path)"); fflush(stdout)
             done(true)
         }, icons: { NSWorkspace.shared.icon(forFile: $0) }, preferences: nil, own: "local.claude-switcher.demo")
-        apps.setEnabled(true)
+        if enabled { apps.setEnabled(true) }
         return apps
     }
 

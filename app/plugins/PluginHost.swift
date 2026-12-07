@@ -161,10 +161,15 @@ final class PluginHost: ObservableObject {
         active?.submit(query: query.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    /// 首页是否为功能入口。带了插件框架就是（正式 App 始终如此，首次安装也一样），与是否启用了插件无关：
+    /// 「Claude 切换器」「管理插件」「检查更新」常驻首页，启用的插件并列其后。
+    /// 不带任何插件的宿主（隔离测试使用）保持原来的切换器首页。
+    var launcher: Bool { !plugins.isEmpty }
+
     /// 面板即将显示或回到首页时调用：首页为功能入口且用户打开了「最近使用的应用」时刷新清单，
     /// 其余情况什么也不做（不查询、不读文件）。
     func panelWillShow() {
-        guard !enabledIDs.isEmpty else { return }
+        guard launcher else { return }
         apps?.refresh()
     }
 
@@ -287,7 +292,7 @@ struct PluginManagerView: View {
             }
             if let apps = host.apps {
                 option(icon: "square.grid.2x2", title: "显示最近使用的应用",
-                       detail: "启用任一插件后，在首页列出最近使用的应用，并可按名称或拼音搜索后打开。应用清单来自系统的聚焦索引，只在本机内存中使用；Claude 桌面版不会出现在这里。") {
+                       detail: "在首页列出最近使用的应用，并可按名称或拼音搜索后打开。应用清单来自系统的聚焦索引，只在本机内存中使用；Claude 桌面版不会出现在这里。") {
                     Toggle("显示最近使用的应用", isOn: Binding(get: { apps.enabled }, set: { apps.setEnabled($0) }))
                         .labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }

@@ -1362,12 +1362,45 @@ struct MenuBarModelTests {
                 delegate.handleEscape()
                 try expect(delegate.mainWindow?.isVisible == false, "回到首页后 Esc 收起面板")
                 try expect(f.calls.count == 4, "返回与收起不得触发额外检查")
+            case "launcher_default_home":
+                // 首次安装：带插件框架但没有启用任何插件，首页同样是功能入口。
+                let host = PluginHost(plugins: [StubPlugin()], defaults: nil)
+                try expect(host.launcher && host.enabled.isEmpty && !PluginHost.none().launcher,
+                           "带了插件框架首页就是功能入口，与是否启用插件无关")
+                let vm = f.vm()
+                let delegate = AppDelegate(vm: vm, plugins: host)
+                delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+                try f.idle(vm)
+                pump(0.3)
+                try f.idle(vm)
+                try expect(f.calls == ["status"], "没有启用插件时启动同样不做 14 项检查，只读取本机账号状态")
+                try expect(vm.phase == .idle && delegate.mainWindow?.isVisible == true, "面板应显示且状态为待检查")
+                vm.showSwitcherRequest = true
+                try spin { f.calls.contains("checkdetail") }
+                try f.idle(vm)
+                try expect(f.calls == ["status", "checkdetail", "get-client", "status"] && vm.phase == .ready && !vm.showSwitcherRequest,
+                           "进入「Claude 切换器」时才做完整检查")
+                pump(0.2)
+                delegate.handleEscape()
+                pump(0.2)
+                try expect(delegate.mainWindow?.isVisible == true, "在切换器页面按 Esc 应先回到首页")
+                delegate.handleEscape()
+                try expect(delegate.mainWindow?.isVisible == false, "回到首页后 Esc 收起面板")
+                let view = QuickPanelView(vm: vm, onDismiss: {}, plugins: host)
+                view.performSearchResult(for: "stub")
+                pump(0.1)
+                try expect(host.activeID == nil, "停用的插件不能经搜索进入")
+                view.performSearchResult(for: "快捷键")
+                try spin { f.updateCalls == ["check"] && !vm.checkingUpdate }
+                try expect(f.calls.count == 4, "搜索「快捷键」进入「检查更新」页，只做只读的版本检查，不触发环境检查")
+                try expect(QuickPanelView.listedActionTitles(launcher: true).contains("检查更新") == false,
+                           "「检查更新」是首页上的全局入口")
             case "launcher_classic_unchanged":
                 let vm = f.vm()
                 let delegate = AppDelegate(vm: vm)
                 delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
                 try f.idle(vm)
-                try expect(f.calls == ["checkdetail", "get-client", "status"] && vm.phase == .ready, "没有启用插件时启动检查与原来一致")
+                try expect(f.calls == ["checkdetail", "get-client", "status"] && vm.phase == .ready, "不带插件框架时启动检查与原来一致")
                 vm.showSwitcherRequest = true
                 pump(0.3)
                 try f.idle(vm)
@@ -1394,7 +1427,7 @@ struct MenuBarModelTests {
             case "launcher_global_entries":
                 let all = QuickPanelView.listedActionTitles(launcher: false)
                 let listed = QuickPanelView.listedActionTitles(launcher: true)
-                try expect(all.count == 6 && all.contains("检查更新"), "没有启用插件时常用操作保持原样")
+                try expect(all.count == 6 && all.contains("检查更新"), "不带插件框架时常用操作保持原样")
                 try expect(listed == all.filter { $0 != "检查更新" }, "首页为功能入口时，「检查更新」不再列在切换器的常用操作里")
                 let vm = f.vm()
                 let view = QuickPanelView(vm: vm, onDismiss: {}, plugins: launcherHost())
@@ -1407,7 +1440,7 @@ struct MenuBarModelTests {
                 let classic = QuickPanelView(vm: classicVM, onDismiss: {})
                 classic.performSearchResult(for: "检查更新")
                 try spin { f.updateCalls == ["check", "check"] && !classicVM.checkingUpdate }
-                try expect(classicVM.updateAvailable, "没有启用插件时搜索「检查更新」照常可用")
+                try expect(classicVM.updateAvailable, "不带插件框架时搜索「检查更新」照常可用")
             default:
                 throw TestFailure(description: "未知测试场景：\(name)")
             }

@@ -1732,12 +1732,12 @@ private enum QuickPanelAction: String, CaseIterable {
         case .settings: return "设置 日志 诊断 代理 settings log"
         case .fingerprint: return "指纹 字体 GPU fingerprint"
         case .client: return "代理 节点 clash verge flclash shadowrocket sing-box surge proxy client"
-        case .update: return "版本 update version"
+        case .update: return "版本 update version 快捷键 快捷呼出 呼出 shortcut hotkey"
         }
     }
 
     /// 「常用操作」里列出的操作。首页为功能入口时，「检查更新」是首页上的全局入口，
-    /// 不再列在「Claude 切换器」里；没有启用插件时首页就是切换器，保持原样。
+    /// 不再列在「Claude 切换器」里；不带插件框架的宿主首页就是切换器，保持原样。
     static func listed(launcher: Bool) -> [QuickPanelAction] {
         launcher ? allCases.filter { $0 != .update } : allCases
     }
@@ -1769,9 +1769,9 @@ struct QuickPanelView: View {
     }
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    /// 启用了任一插件时，首页是插件入口，「Claude 切换器」与插件并列为一个图标；
-    /// 没有启用插件时首页就是切换器本身，与接入插件框架前一致。
-    private var launcher: Bool { !plugins.enabled.isEmpty }
+    /// 首页是功能入口：「Claude 切换器」「管理插件」「检查更新」常驻，启用的插件并列其后；
+    /// 首次安装、没有启用任何插件时也是如此。只有不带插件框架的宿主才是原来的切换器首页。
+    private var launcher: Bool { plugins.launcher }
     private var matchingAccounts: [String] { accountsMatching(term) }
     private func accountsMatching(_ term: String) -> [String] {
         VM.accountLetters.filter { account in
@@ -1950,7 +1950,7 @@ struct QuickPanelView: View {
                 sectionHeading(term.isEmpty ? "常用操作" : "匹配操作", detail: "")
                 actionsGrid
             }
-            // 没有启用插件时，这里只在搜索插件相关词时出现「管理插件」入口。
+            // 这是不带插件框架时的切换器首页，以下插件区在这种宿主里不会出现。
             if !matchingPlugins.isEmpty || matchesPluginManager {
                 sectionHeading(term.isEmpty ? "插件" : "匹配插件", detail: "")
                 tileGrid { pluginTiles }
@@ -2004,7 +2004,7 @@ struct QuickPanelView: View {
         tileGrid { ForEach(matchingActions, id: \.self) { action in actionButton(action) } }
     }
 
-    // MARK: 插件入口首页（启用了任一插件时）
+    // MARK: 功能入口首页（默认首页；首次安装、没有启用插件时也是它）
     //
     // 首页只列出功能图标，不显示检查结果，也不在打开时触发 14 项检查；
     // 「Claude 切换器」与插件并列，点进去才检查环境。后台监测发现异常时图标带红色徽标。
@@ -2083,13 +2083,13 @@ struct QuickPanelView: View {
         }
     }
 
-    // MARK: 插件入口（没有已启用的插件时，以下内容全部不显示）
+    // MARK: 插件入口（没有启用插件时，只有「管理插件」）
 
     private var matchingPlugins: [SwitcherPlugin] { plugins.matching(term) }
-    /// 「插件管理」入口：搜索插件相关词时出现；有已启用插件时也常驻在插件区末尾。
+    /// 「插件管理」入口：常驻首页，搜索插件相关词时也出现。
     private var matchesPluginManager: Bool {
         guard !plugins.plugins.isEmpty else { return false }
-        if term.isEmpty { return !plugins.enabled.isEmpty }
+        if term.isEmpty { return true }
         return "插件 插件管理 扩展 plugin plugins".localizedCaseInsensitiveContains(term)
             || plugins.plugins.contains { ($0.title + " " + $0.keywords).localizedCaseInsensitiveContains(term) }
     }
@@ -2408,6 +2408,8 @@ struct QuickPanelView: View {
             detailIntro("检查新版本", subtitle: "检查版本后，由你确认更新 App 与核心并重启")
             outputBox(vm.updateText.isEmpty ? "尚未检查" : vm.updateText)
             UpdateControls(vm: vm)
+            // 呼出快捷键是整个面板的设置，不属于「Claude 切换器」的检查设置，与版本更新放在同一个全局页面。
+            shortcutSettings
         case .ai:
             detailIntro("交给本地 AI 配置", subtitle: "复制提示词，按仓库 AGENTS.md 安装与排障")
             outputBox(vm.aiPrompt)
@@ -2434,7 +2436,6 @@ struct QuickPanelView: View {
     private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             detailIntro("检查偏好", subtitle: "只允许自定义以下六项非关键检查；硬性安全项始终执行")
-            shortcutSettings
             BodyguardSettingsView(settings: guardSettings, operationsBusy: vm.isBusy || vm.settingsBusy)
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 13) {
                 ForEach(VM.optionalChecks, id: \.key) { item in
@@ -2548,12 +2549,11 @@ struct QuickPanelView: View {
             Image(systemName: "lock.shield").font(.system(size: 10))
             Text("硬性安全项必须通过 · 灰色表示已跳过").font(.system(size: 10))
             Spacer()
-            // 插件管理是面板的全局入口；首页为功能入口时首页已有「管理插件」图标，这里不重复。
-            // 没有启用插件时，这是唯一常驻的入口。
+            // 插件管理是面板的全局入口；首页已有「管理插件」图标，这里只在其他页面提供。
             if !plugins.plugins.isEmpty && page != .plugins && !(launcher && page == .home) {
                 Button("管理插件") { showPluginManager() }
                     .buttonStyle(.plain).font(.system(size: 10))
-                    .help(plugins.enabled.isEmpty ? "启用插件后，首页变为功能入口" : "已启用 \(plugins.enabled.count) 个插件")
+                    .help(plugins.enabled.isEmpty ? "尚未启用插件" : "已启用 \(plugins.enabled.count) 个插件")
             }
             Button("AI 配置") { show(.ai) }
                 .buttonStyle(.plain).font(.system(size: 10))
@@ -3272,11 +3272,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         if enableSystemIntegration {
             widgetPublisher = WidgetStatusPublisher(appGroup: Bundle.main.object(forInfoDictionaryKey: "ClaudeSwitcherAppGroup") as? String)
             let result = hotKey.replace(with: preferences.shortcut)
-            if result != noErr { preferences.shortcutMessage = "呼出快捷键注册失败（\(result)），请在检查设置中更换；菜单栏仍可使用" }
+            if result != noErr { preferences.shortcutMessage = "呼出快捷键注册失败（\(result)），请在「检查更新」页更换；菜单栏仍可使用" }
         }
         showMainWindow()
-        // 启用了插件时首页是插件入口：启动不做 14 项检查，进入「Claude 切换器」时再检查。
-        vm.start(audit: plugins.enabled.isEmpty)
+        // 首页是功能入口：启动不做 14 项检查，进入「Claude 切换器」时再检查。
+        vm.start(audit: !plugins.launcher)
         if let flag = CommandLine.arguments.firstIndex(of: "--update-token"),
            CommandLine.arguments.indices.contains(flag + 1) {
             vm.acknowledgeUpdate(token: CommandLine.arguments[flag + 1])
@@ -3339,8 +3339,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             }
             item("呼出快捷面板", #selector(menuOpen))
             item("重新检查", #selector(menuRefresh), enabled: !vm.isBusy && !guardSettings.isApplying)
-            item("检查设置与快捷键", #selector(menuSettings))
-            item("检查更新", #selector(menuUpdate))
+            item("检查设置", #selector(menuSettings))
+            item("检查更新与快捷键", #selector(menuUpdate))
             menu.addItem(.separator())
             item("退出 Claude 切换器", #selector(menuQuit), enabled: vm.canQuit && !guardSettings.isApplying)
             statusItem?.menu = menu
