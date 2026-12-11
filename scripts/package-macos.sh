@@ -193,7 +193,7 @@ cp "$ROOT/scripts/build-macos-widget.sh" "$ROOT/scripts/package-macos.sh" "$ROOT
 cp "$ROOT/docs/MACOS-WIDGET.md" "$ROOT/docs/MACOS-UPDATES.md" "$KIT_ROOT/docs/"
 cp "$ROOT/assets/icon-2048.png" "$KIT_ROOT/assets/"
 cp "$ROOT/docs/screenshot.png" "$KIT_ROOT/docs/"
-cp "$ROOT/docs/images/macos-background-polling.png" "$KIT_ROOT/docs/images/"
+cp "$ROOT/docs/images/macos-background-polling.png" "$ROOT/docs/images/macos-switcher-page.png" "$KIT_ROOT/docs/images/"
 chmod +x "$KIT_ROOT/installer/安装.command" "$KIT_ROOT/installer/卸载.command"
 for ITEM in \
     README.md README.en.md AGENTS.md SECURITY.md LICENSE SHA256SUMS VERSION \

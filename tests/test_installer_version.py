@@ -61,6 +61,7 @@ class InstallerVersionTests(unittest.TestCase):
             "scripts/build-macos-widget.sh", "scripts/package-macos.sh", "scripts/verify-macos-update.py",
             "assets/icon-2048.png", "docs/MACOS-WIDGET.md", "docs/MACOS-UPDATES.md",
             "docs/screenshot.png", "docs/images/macos-background-polling.png",
+            "docs/images/macos-switcher-page.png",
         )
         for relative in files:
             path = self.source / relative
