@@ -918,6 +918,8 @@ struct PanelTile: View {
     let icon: String
     var badge: String? = nil
     var badgeColor: Color = ClaudeTheme.accent
+    /// 被方向键选中。
+    var selected: Bool = false
     let action: () -> Void
 
     @Environment(\.isEnabled) private var isEnabled
@@ -946,13 +948,15 @@ struct PanelTile: View {
                 Text(title).font(.system(size: 11)).foregroundColor(ClaudeTheme.ink).lineLimit(1)
             }
             .frame(maxWidth: .infinity).padding(.vertical, 9)
-            .background(isHovered && isEnabled ? ClaudeTheme.highlight : Color.clear)
+            .background(selected ? ClaudeTheme.accentTint : (isHovered && isEnabled ? ClaudeTheme.highlight : Color.clear))
             .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(selected ? ClaudeTheme.accent : Color.clear, lineWidth: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .accessibilityLabel(badge.map { "\(title)，\($0)" } ?? title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -1743,6 +1747,31 @@ private enum QuickPanelAction: String, CaseIterable {
     }
 }
 
+/// 首页（功能入口）上可以用方向键选中的条目。
+private enum HomeEntry: Hashable {
+    case switcher, plugin(String), models, manager, update
+    case app(String), account(String), action(QuickPanelAction)
+
+    var id: String {
+        switch self {
+        case .switcher: return "switcher"
+        case .plugin(let id): return PluginHost.entry(plugin: id)
+        case .models: return "models"
+        case .manager: return "manager"
+        case .update: return "update"
+        case .app(let path): return "app:" + path
+        case .account(let letter): return "account:" + letter
+        case .action(let action): return "action:" + action.rawValue
+        }
+    }
+}
+
+/// 首页的一个区块：其中的条目与每行个数。
+private struct HomeSection {
+    let entries: [HomeEntry]
+    let columns: Int
+}
+
 struct QuickPanelView: View {
     @ObservedObject var vm: VM
     @ObservedObject var guardSettings: BodyguardSettings
@@ -1813,16 +1842,22 @@ struct QuickPanelView: View {
         VStack(spacing: 0) {
             searchHeader
             Divider().overlay(ClaudeTheme.cardBorder)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if page == .home {
-                        if launcher { launcherContent } else { homeContent }
-                    } else { detailContent }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        if page == .home {
+                            if launcher { launcherContent } else { homeContent }
+                        } else { detailContent }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(24)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(guardSettings.isApplying)
+                // 方向键把选择移出可见范围时跟着滚动。
+                .onChange(of: plugins.selection) { id in
+                    if let id = id { proxy.scrollTo(id) }
+                }
             }
-            .disabled(guardSettings.isApplying)
             footer
         }
         .frame(width: 760, height: 560)
@@ -1839,7 +1874,9 @@ struct QuickPanelView: View {
         .onChange(of: vm.showUpdateSheet) { _ in consumeNavigationRequest() }
         .onChange(of: vm.showSwitcherRequest) { _ in consumeNavigationRequest() }
         .onChange(of: page) { _ in copied = false; syncEscape() }
+        .onChange(of: query) { plugins.homeQueryChanged(empty: $0.isEmpty) }
         .onChange(of: plugins.enabledIDs) { _ in modeChanged() }
+        .onReceive(plugins.keyRequests) { handleKey($0) }
         .onReceive(plugins.exitRequests) { _ in
             if plugins.active != nil { show(.home) } else { back() }
         }
@@ -1862,8 +1899,10 @@ struct QuickPanelView: View {
     }
 
     /// 首页为插件入口时，Esc 在非首页先返回上一级；否则保持原有的收起面板。
+    /// 同时告诉宿主首页是否正在显示：方向键只在首页移动选择。
     private func syncEscape() {
         plugins.escapeReturns = launcher && page != .home
+        plugins.homeVisible = launcher && page == .home
     }
 
     /// 启用或停用插件后首页形态可能改变。
@@ -1896,12 +1935,14 @@ struct QuickPanelView: View {
                 .accessibilityLabel(page != .switcher && root == .switcher && launcher ? "返回 Claude 切换器" : "返回快捷面板")
             }
             if page == .home {
-                TextField(launcher ? (recentApps == nil ? "搜索插件、账号或操作…" : "搜索插件、应用、账号或操作…")
-                                   : "搜索账号、检查或操作…", text: $query)
+                if launcher, let clip = plugins.clip, let target = plugins.clipTarget {
+                    clipChip(clip, target: target)
+                }
+                TextField(homePlaceholder, text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 23, weight: .regular))
                     .focused($searchFocused)
-                    .onSubmit { performSearchResult(for: query) }
+                    .onSubmit { submitHome() }
                     .accessibilityLabel(launcher ? "搜索插件、账号或操作" : "搜索账号、检查或操作")
             } else if page == .plugin, let plugin = plugins.active {
                 Label(plugin.title, systemImage: plugin.icon)
@@ -1933,6 +1974,46 @@ struct QuickPanelView: View {
             .accessibilityLabel("收起快捷面板")
         }
         .padding(.horizontal, 25).padding(.vertical, 20)
+    }
+
+    private var homePlaceholder: String {
+        guard launcher else { return "搜索账号、检查或操作…" }
+        if let target = plugins.clipTarget { return "回车打开「\(target.title)」，退格移除图片…" }
+        return recentApps == nil ? "搜索插件、账号或操作…" : "搜索插件、应用、账号或操作…"
+    }
+
+    /// 剪贴板里新复制的图片：点击或回车交给接收图片的插件，退格或点关闭按钮移除。
+    private func clipChip(_ clip: PanelClip, target: SwitcherPlugin) -> some View {
+        HStack(spacing: 4) {
+            Button { open(target) } label: {
+                HStack(spacing: 6) {
+                    Group {
+                        if let image = clip.thumbnail {
+                            Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                        } else {
+                            Image(systemName: "photo").font(.system(size: 15)).foregroundColor(ClaudeTheme.ink)
+                        }
+                    }
+                    .frame(width: 34, height: 34)
+                    .background(ClaudeTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(ClaudeTheme.cardBorder))
+                    if clip.thumbnail == nil {
+                        Text(clip.label).font(.system(size: 11)).foregroundColor(ClaudeTheme.ink)
+                            .lineLimit(1).truncationMode(.middle).frame(maxWidth: 130)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .help("\(clip.label)：点击或按回车交给「\(target.title)」")
+            .accessibilityLabel("\(clip.label)，按回车交给\(target.title)")
+            Button { plugins.dismissClip() } label: {
+                Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundColor(ClaudeTheme.muted)
+            }
+            .buttonStyle(.plain)
+            .help("移除图片（搜索框为空时也可以按退格）")
+            .accessibilityLabel("移除剪贴板图片")
+        }
     }
 
     private var homeContent: some View {
@@ -2014,16 +2095,106 @@ struct QuickPanelView: View {
         term.isEmpty || "Claude 切换器 账号切换 环境检查 安检 switcher".localizedCaseInsensitiveContains(term)
     }
 
-    private var switcherTile: some View {
+    private func switcherTile(selected: Bool) -> some View {
         PanelTile(title: "Claude 切换器", icon: "shield.lefthalf.filled",
-                  badge: vm.phase == .failed ? "!" : nil, badgeColor: ClaudeTheme.error) { show(.switcher) }
+                  badge: vm.phase == .failed ? "!" : nil, badgeColor: ClaudeTheme.error,
+                  selected: selected) { show(.switcher) }
             .help(vm.phase == .failed ? "环境检查未通过，点击查看" : "检查环境、切换账号；进入时检查环境")
+    }
+
+    /// 首页的功能图标，按显示顺序：「Claude 切换器」、插件、「AI 模型」、「管理插件」、「检查更新」。
+    private var functionEntries: [HomeEntry] {
+        var entries: [HomeEntry] = []
+        if matchesSwitcher { entries.append(.switcher) }
+        entries += matchingPlugins.map { HomeEntry.plugin($0.id) }
+        if matchesModels { entries.append(.models) }
+        if matchesPluginManager { entries.append(.manager) }
+        if matchesUpdate { entries.append(.update) }
+        return entries
+    }
+
+    @ViewBuilder private func functionTile(_ entry: HomeEntry) -> some View {
+        let selected = plugins.selection == entry.id
+        switch entry {
+        case .switcher: switcherTile(selected: selected)
+        case .plugin(let id):
+            if let plugin = plugins.plugin(id) {
+                PanelTile(title: plugin.title, icon: plugin.icon, badge: plugin.badge, selected: selected) { activate(entry) }
+            }
+        case .models: PanelTile(title: "AI 模型", icon: "sparkles", selected: selected) { activate(entry) }
+        case .manager: PanelTile(title: "管理插件", icon: "puzzlepiece.extension", selected: selected) { activate(entry) }
+        case .update: updateTile(selected: selected)
+        case .app, .account, .action: EmptyView()
+        }
+    }
+
+    private var functionTiles: some View {
+        tileGrid { ForEach(functionEntries, id: \.self) { entry in functionTile(entry).id(entry.id) } }
+    }
+
+    // MARK: 方向键选择
+    //
+    // 首页的图标可以用方向键选中、回车打开。按键由 AppDelegate 的监听转给 PluginHost，再到这里；
+    // 没有选中任何条目时回车仍按搜索词执行，与原来一致。
+
+    /// 首页上可用方向键选择的条目，按区块排列；顺序与 launcherContent 的显示一致。
+    private var homeSections: [HomeSection] {
+        guard launcher else { return [] }
+        if term.isEmpty {
+            return [HomeSection(entries: functionEntries, columns: 6),
+                    HomeSection(entries: (recentApps?.recent ?? []).map { HomeEntry.app($0.path) }, columns: 6)]
+        }
+        return [HomeSection(entries: functionEntries, columns: 6),
+                HomeSection(entries: matchingApps.map { HomeEntry.app($0.path) }, columns: 6),
+                HomeSection(entries: matchingAccounts.map { HomeEntry.account($0) }, columns: 4),
+                HomeSection(entries: matchingActions.map { HomeEntry.action($0) }, columns: 6)]
+    }
+
+    private var homeGrid: PanelGrid {
+        var grid = PanelGrid()
+        for section in homeSections { grid.add(section.entries.map { $0.id }, columns: section.columns) }
+        return grid
+    }
+
+    private var selectedEntry: HomeEntry? {
+        guard let id = plugins.selection else { return nil }
+        return homeSections.flatMap { $0.entries }.first { $0.id == id }
+    }
+
+    private func handleKey(_ key: PanelKey) {
+        guard launcher, page == .home, !guardSettings.isApplying else { return }
+        if key == .enter { submitHome() }
+        else { plugins.select(homeGrid.move(from: plugins.selection, key)) }
+    }
+
+    /// 搜索框回车：有方向键选中的条目时打开它，否则按搜索词执行。
+    private func submitHome() {
+        if launcher, let entry = selectedEntry { activate(entry) } else { performSearchResult(for: query) }
+    }
+
+    private func activate(_ entry: HomeEntry) {
+        guard !guardSettings.isApplying else { return }
+        switch entry {
+        case .switcher: show(.switcher)
+        case .plugin(let id):
+            // 插件认领的输入（如任务单号）带入插件；按名称或关键词命中时不带入。
+            if let plugin = plugins.plugin(id) { open(plugin, query: !term.isEmpty && plugin.claims(query: term) ? term : "") }
+        case .models: showModels()
+        case .manager: show(.plugins)
+        case .update: perform(.update)
+        case .app(let path):
+            if let app = recentApps?.apps.first(where: { $0.path == path }) { openApp(app) }
+        case .account(let letter):
+            if !vm.isBusy && !vm.coreMissing { switchAccount(letter) }
+        case .action(let action):
+            if !(actionNeedsIdle(action) && vm.isBusy) { perform(action) }
+        }
     }
 
     private var launcherContent: some View {
         VStack(alignment: .leading, spacing: 22) {
             if term.isEmpty {
-                tileGrid { switcherTile; pluginTiles; updateTile }
+                functionTiles
                 if let apps = recentApps {
                     PluginMessageBar(text: apps.message, isError: true)
                     if !apps.recent.isEmpty {
@@ -2032,13 +2203,9 @@ struct QuickPanelView: View {
                     }
                 }
             } else {
-                if matchesSwitcher || !matchingPlugins.isEmpty || matchesPluginManager || matchesModels || matchesUpdate {
+                if !functionEntries.isEmpty {
                     sectionHeading("匹配功能", detail: "")
-                    tileGrid {
-                        if matchesSwitcher { switcherTile }
-                        pluginTiles
-                        if matchesUpdate { updateTile }
-                    }
+                    functionTiles
                 }
                 if !matchingApps.isEmpty {
                     sectionHeading("匹配应用", detail: "")
@@ -2047,7 +2214,9 @@ struct QuickPanelView: View {
                 if !matchingAccounts.isEmpty {
                     sectionHeading("切换账号", detail: "每次切换前重新完成安全检查")
                     HStack(spacing: 12) {
-                        ForEach(matchingAccounts, id: \.self) { account in accountButton(account) }
+                        ForEach(matchingAccounts, id: \.self) { account in
+                            accountButton(account).id(HomeEntry.account(account).id)
+                        }
                     }
                 }
                 if !matchingActions.isEmpty {
@@ -2058,8 +2227,7 @@ struct QuickPanelView: View {
                     sectionHeading("匹配检查", detail: "\(matchingChecks.count) 项")
                     checksGrid(matchingChecks)
                 }
-                if !matchesSwitcher && matchingPlugins.isEmpty && !matchesPluginManager && !matchesModels
-                    && !matchesUpdate && matchingApps.isEmpty && matchingAccounts.isEmpty
+                if functionEntries.isEmpty && matchingApps.isEmpty && matchingAccounts.isEmpty
                     && matchingActions.isEmpty && matchingChecks.isEmpty {
                     noResults("试试插件名、账号 A、DNS 或设置")
                 }
@@ -2114,9 +2282,9 @@ struct QuickPanelView: View {
         let action = QuickPanelAction.update
         return term.isEmpty || (action.title + " " + action.keywords).localizedCaseInsensitiveContains(term)
     }
-    private var updateTile: some View {
+    private func updateTile(selected: Bool) -> some View {
         PanelTile(title: QuickPanelAction.update.title, icon: QuickPanelAction.update.icon,
-                  badge: vm.updateAvailable ? "新" : nil) { perform(.update) }
+                  badge: vm.updateAvailable ? "新" : nil, selected: selected) { perform(.update) }
             .help(vm.updateAvailable ? "发现新版本，点击查看" : "检查 Claude 切换器的新版本")
     }
 
@@ -2150,7 +2318,9 @@ struct QuickPanelView: View {
         if let apps = recentApps {
             tileGrid {
                 ForEach(list) { app in
-                    AppTile(title: app.name, image: apps.icon(for: app)) { openApp(app) }
+                    AppTile(title: app.name, image: apps.icon(for: app),
+                            selected: plugins.selection == HomeEntry.app(app.path).id) { openApp(app) }
+                        .id(HomeEntry.app(app.path).id)
                 }
             }
         }
@@ -2167,6 +2337,7 @@ struct QuickPanelView: View {
         guard !guardSettings.isApplying, plugins.open(plugin.id, query: query) else { return }
         page = .plugin
         self.query = ""
+        plugins.homeQueryChanged(empty: true)
         searchFocused = false
         pluginSearchFocused = true
     }
@@ -2238,6 +2409,7 @@ struct QuickPanelView: View {
 
     private func accountButton(_ account: String) -> some View {
         let active = vm.current == account
+        let selected = plugins.selection == HomeEntry.account(account).id
         return Button {
             guard !guardSettings.isApplying else { return }
             switchAccount(account)
@@ -2260,7 +2432,9 @@ struct QuickPanelView: View {
             .frame(maxWidth: .infinity)
             .background(active ? ClaudeTheme.accent : ClaudeTheme.card)
             .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(active ? Color.clear : ClaudeTheme.cardBorder))
+            .overlay(RoundedRectangle(cornerRadius: 14)
+                .stroke(selected ? (active ? ClaudeTheme.ink : ClaudeTheme.accent) : (active ? Color.clear : ClaudeTheme.cardBorder),
+                        lineWidth: selected ? 2 : 1))
         }
         .buttonStyle(.plain)
         .disabled(vm.isBusy || vm.coreMissing)
@@ -2275,8 +2449,10 @@ struct QuickPanelView: View {
     }
 
     private func actionButton(_ action: QuickPanelAction) -> some View {
-        PanelTile(title: action.title, icon: action.icon) { perform(action) }
+        PanelTile(title: action.title, icon: action.icon,
+                  selected: plugins.selection == HomeEntry.action(action).id) { perform(action) }
             .disabled(actionNeedsIdle(action) && vm.isBusy)
+            .id(HomeEntry.action(action).id)
     }
 
     private func actionNeedsIdle(_ action: QuickPanelAction) -> Bool {
@@ -2335,6 +2511,7 @@ struct QuickPanelView: View {
         else if page == .home || page == .switcher { root = page }
         page = destination
         query = ""
+        plugins.homeQueryChanged(empty: true)
         searchFocused = destination == .home
         if destination == .settings { vm.loadCheckConfig(); guardSettings.refresh() }
         if launcher {
@@ -3267,6 +3444,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 self.handleShortcutPress(timestamp: event.timestamp, isRepeat: event.isARepeat)
                 return nil
             }
+            // 首页的方向键、回车与退格；输入法正在组字时交还给输入法。
+            let composing = (self.mainWindow?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+            if let key = AppDelegate.panelKey(code: event.keyCode, modifiers: event.modifierFlags, composing: composing),
+               self.plugins.handleHomeKey(key) {
+                return nil
+            }
             return event
         }
         if enableSystemIntegration {
@@ -3378,6 +3561,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         // 正在使用的插件借此保存需要保留的内容（如 JSON 编辑器的历史）；没有插件打开时什么也不做。
         plugins.flush()
         mainWindow?.orderOut(nil)
+        plugins.panelDidHide()
+    }
+
+    /// 首页处理的按键：不带修饰键的方向键、回车与退格。带修饰键的（如 ⌥←、⌘←）与输入法组字期间的按键留给输入框。
+    static func panelKey(code: UInt16, modifiers: NSEvent.ModifierFlags, composing: Bool) -> PanelKey? {
+        guard !composing, modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return nil }
+        switch Int(code) {
+        case kVK_LeftArrow: return .left
+        case kVK_RightArrow: return .right
+        case kVK_UpArrow: return .up
+        case kVK_DownArrow: return .down
+        case kVK_Return, kVK_ANSI_KeypadEnter: return .enter
+        case kVK_Delete: return .delete
+        default: return nil
+        }
     }
 
     /// 插件打开时 Esc 先退回首页；没有插件打开时保持原有的收起面板。

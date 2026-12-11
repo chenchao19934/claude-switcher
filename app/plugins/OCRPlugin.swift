@@ -12,7 +12,11 @@ import UniformTypeIdentifiers
 //
 // 剪贴板：进入插件时自动读取剪贴板里的图片并识别；插件打开期间面板重新获得焦点时，
 // 剪贴板若有新图片也会自动识别。先看变更计数与类型，确有图片才读取内容。
-// 进入插件之前不读取剪贴板、不访问文件。本文件不包含任何网络代码。
+// 进入插件之前，本插件不读取剪贴板、不访问文件。本文件不包含任何网络代码。
+// （启用本插件后，首页会由面板显示剪贴板里新复制的图片并默认选中本插件，见 PluginHost；可在「管理插件」里关闭。）
+//
+// 识别结果可以交给其他已启用的插件（如「AI 翻译」）：入口只在有这样的插件时出现，
+// 点了才把文字交出去；图片始终不离开本机。
 //
 // 未提供：提取表格、提取公式、应用内截图（系统框架不提供前两项，免费的三方接口都要把截图上传到外部服务；
 // 截图请用系统快捷键 ⌃⇧⌘4 截到剪贴板）。
@@ -248,7 +252,10 @@ final class OCRPlugin: ObservableObject, SwitcherPlugin {
     let icon = "text.viewfinder"
     let keywords = "ocr 文字识别 提取文字 识别文字 图片转文字 截图识别 text recognition"
     let searchPlaceholder = "粘贴图片路径后回车，或直接回车读取剪贴板…"
+    let acceptsImages = true
     var onChange: (() -> Void)?
+    /// 由宿主设置：把识别结果交给其他已启用的插件。
+    var outlet: PluginOutlet?
 
     @Published private(set) var stage: Stage = .empty
     /// 正在识别或已识别的图片。
@@ -454,6 +461,15 @@ final class OCRPlugin: ObservableObject, SwitcherPlugin {
         else { setMessage("无法写入剪贴板", error: true) }
     }
 
+    /// 可以接着处理识别结果的其他插件（如「AI 翻译」）；没有启用这样的插件时为空。
+    var textTargets: [PluginTextTarget] { outlet?.targets() ?? [] }
+
+    /// 把识别结果（含用户的修改）交给另一个插件，并切换过去。
+    func send(to target: String) {
+        guard active, stage == .done, !text.isEmpty else { return }
+        if outlet?.send(text, target) != true { setMessage("无法把识别结果交给该插件", error: true) }
+    }
+
     /// 写入剪贴板并记下新的变更计数，避免把自己写入的内容当成新输入。
     private func write(_ text: String) -> Bool {
         let written = pasteboard.write(text)
@@ -605,6 +621,12 @@ struct OCRPluginView: View {
             Button("复制结果") { plugin.copy() }
                 .buttonStyle(.borderedProminent).tint(ClaudeTheme.accent)
                 .disabled(recognizing || plugin.text.isEmpty)
+            // 接着处理识别结果的入口：只在启用了能接收文字的插件（如「AI 翻译」）时出现。
+            ForEach(plugin.textTargets) { target in
+                Button(target.action) { plugin.send(to: target.id) }
+                    .disabled(recognizing || plugin.text.isEmpty)
+                    .help("把识别出的文字交给「\(target.title)」；图片不会被发送")
+            }
         }
         .controlSize(.small)
     }

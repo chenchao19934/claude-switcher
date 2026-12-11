@@ -227,8 +227,10 @@ final class URLSessionExampleTransport: NSObject, ExampleTransport, URLSessionTa
 
 ```swift
 static func live() -> PluginHost {
-    PluginHost(plugins: [JiraPlugin.live(), TinyPNGPlugin.live(), OCRPlugin.live(), JSONEditorPlugin.live(),
-                         ExamplePlugin.live()], defaults: .standard)
+    let ai = AIService.live()
+    return PluginHost(plugins: [JiraPlugin.live(), TinyPNGPlugin.live(), OCRPlugin.live(), JSONEditorPlugin.live(),
+                                TodoPlugin.live(ai: ai), TranslatePlugin.live(ai: ai), ExamplePlugin.live()],
+                      defaults: .standard, ai: ai, apps: RecentApps.live(), clipboard: SystemPanelClipboard())
 }
 ```
 

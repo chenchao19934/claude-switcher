@@ -669,3 +669,44 @@ final class FakeAppCatalog: AppCatalog {
         queued.forEach { $0() }
     }
 }
+
+// MARK: - 首页的剪贴板图片
+
+/// 内存中的假剪贴板（首页用），并记录每一次访问。
+final class MemoryPanelClipboard: PanelClipboard {
+    /// 任何访问（变更计数或内容）的次数。
+    private(set) var touches = 0
+    /// 读取内容的次数。
+    private(set) var reads = 0
+    private var count = 0
+    private var held: PanelClip?
+
+    /// 复制了一张图片或截图。
+    func putImage() {
+        count += 1
+        held = PanelClip(thumbnail: NSImage(size: NSSize(width: 8, height: 8)), label: "剪贴板图片")
+    }
+
+    /// 在访达复制了一个图片文件：只有文件名，没有缩略图。
+    func putFile(_ name: String) {
+        count += 1
+        held = PanelClip(thumbnail: nil, label: name)
+    }
+
+    /// 复制了文字等不是图片的内容。
+    func putText() {
+        count += 1
+        held = nil
+    }
+
+    var changeCount: Int {
+        touches += 1
+        return count
+    }
+
+    func image() -> PanelClip? {
+        touches += 1
+        reads += 1
+        return held
+    }
+}

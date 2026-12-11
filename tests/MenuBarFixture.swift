@@ -19,8 +19,9 @@ final class FixtureDelegate: AppDelegate {
                    plugins: Self.demoPlugins(enabled: CommandLine.arguments.contains("--plugins")))
     }
 
-    /// 假 Jira、假 TinyPNG、本机 OCR、JSON 编辑器与待办（配假模型服务）：内存数据与内存凭据，不访问钥匙串、不联网、不保存偏好。
+    /// 假 Jira、假 TinyPNG、本机 OCR、JSON 编辑器、待办与 AI 翻译（配假模型服务）：内存数据与内存凭据，不访问钥匙串、不联网、不保存偏好。
     /// OCR 使用真实的本机识别与系统剪贴板（图片不离开本机）；JSON 历史只在内存里，不读写真实的历史文件。
+    /// 首页会像正式 App 一样读取系统剪贴板里的图片（只生成缩略图，放在内存里），方便预览「复制图片后呼出面板」的效果。
     /// `enabled` 为假时插件全部停用、「最近使用的应用」关闭，即首次安装的样子：首页只有「Claude 切换器」「管理插件」「检查更新」。
     private static func demoPlugins(enabled: Bool) -> PluginHost {
         let store = MemoryJiraCredentialStore(JiraCredentials(site: "https://demo.atlassian.net",
@@ -33,14 +34,15 @@ final class FixtureDelegate: AppDelegate {
         let jira = JiraPlugin(store: store, transport: transport, environment: [:], preferences: nil,
                               opener: { print("DEMO open: \($0.absoluteString)"); fflush(stdout) })
         let ai = demoAI()
-        let host = PluginHost(plugins: [jira, demoTinyPNG(), demoOCR(), demoJSON(), demoTodo(ai)], defaults: nil,
-                              ai: ai, apps: demoApps(enabled: enabled))
+        let host = PluginHost(plugins: [jira, demoTinyPNG(), demoOCR(), demoJSON(), demoTodo(ai), demoTranslate(ai)],
+                              defaults: nil, ai: ai, apps: demoApps(enabled: enabled), clipboard: SystemPanelClipboard())
         guard enabled else { return host }
         host.setEnabled(jira.id, true)
         host.setEnabled("tinypng", true)
         host.setEnabled("ocr", true)
         host.setEnabled("json", true)
         host.setEnabled("todo", true)
+        host.setEnabled("translate", true)
         return host
     }
 
@@ -52,6 +54,9 @@ final class FixtureDelegate: AppDelegate {
         transport.responder = { call in
             if call.system.contains("JSON 数组") {
                 return #"["确认演示需求的范围", "补充登录页的错误提示", "周五前完成联调并回归"]"#
+            }
+            if call.system.contains("翻译助手") {
+                return "【演示译文，没有调用任何模型】\n" + call.user
             }
             if call.user.contains("\"tasks\"") {
                 return "## 工作总结（演示）\n\n### 一、完成情况\n- 这是隔离演示里的示例回答，没有调用任何模型\n\n### 二、进行中与未完成\n- 无\n\n### 三、问题与风险\n- 无\n\n### 四、后续计划\n- 无"
@@ -83,6 +88,15 @@ final class FixtureDelegate: AppDelegate {
             board.clearContents()
             return board.setString(text, forType: .string)
         })
+    }
+
+    /// AI 翻译：经假模型服务「翻译」，选项不保存到偏好；复制译文会写入真实的系统剪贴板。
+    private static func demoTranslate(_ ai: AIService) -> TranslatePlugin {
+        TranslatePlugin(ai: ai, copier: { text in
+            let board = NSPasteboard.general
+            board.clearContents()
+            return board.setString(text, forType: .string)
+        }, preferences: nil)
     }
 
     /// 最近使用的应用：写死的示例清单，不查询聚焦索引；点开只打印，不启动任何应用。

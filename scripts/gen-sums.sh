@@ -13,6 +13,7 @@ shasum -a 256 \
     app/plugins/OCRPlugin.swift \
     app/plugins/JSONEditorPlugin.swift \
     app/plugins/TodoPlugin.swift \
+    app/plugins/TranslatePlugin.swift \
     app/plugins/AIService.swift \
     app/plugins/RecentApps.swift \
     assets/icon-2048.png \

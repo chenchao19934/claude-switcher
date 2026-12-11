@@ -215,6 +215,8 @@ final class RecentApps: ObservableObject {
 struct AppTile: View {
     let title: String
     let image: NSImage?
+    /// 被方向键选中。
+    var selected: Bool = false
     let action: () -> Void
 
     @State private var isHovered = false
@@ -233,13 +235,15 @@ struct AppTile: View {
                 Text(title).font(.system(size: 11)).foregroundColor(ClaudeTheme.ink).lineLimit(1)
             }
             .frame(maxWidth: .infinity).padding(.vertical, 9)
-            .background(isHovered ? ClaudeTheme.highlight : Color.clear)
+            .background(selected ? ClaudeTheme.accentTint : (isHovered ? ClaudeTheme.highlight : Color.clear))
             .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(selected ? ClaudeTheme.accent : Color.clear, lineWidth: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .accessibilityLabel("打开\(title)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .help(title)
     }
 }

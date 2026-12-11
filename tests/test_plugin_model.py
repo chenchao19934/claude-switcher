@@ -1,5 +1,6 @@
-"""macOS plugin framework, shared AI model service, recent-apps launcher and plugin
-(Jira, TinyPNG, OCR, JSON editor, Todo) regression tests.
+"""macOS plugin framework, shared AI model service, recent-apps launcher, launcher keyboard
+selection, clipboard-image hint and plugin (Jira, TinyPNG, OCR, JSON editor, Todo, AI translate)
+regression tests.
 
 Only in-memory fakes from tests/PluginFixtures.swift are used: no Keychain access,
 no network, no real credentials, no Spotlight query, no app launch and no core script.
@@ -42,6 +43,10 @@ SCENARIOS = (
     "todo_file_store", "todo_ai_parse", "todo_ai_generate", "todo_ai_summary",
     "todo_ai_unconfigured_and_stale",
     "apps_default_off", "apps_refresh_sort_match", "apps_open", "panel_apps_search",
+    "panel_grid_moves", "host_home_keys", "host_clipboard_peek", "panel_keys_open_entries",
+    "ocr_handoff",
+    "translate_detect", "translate_idle_no_io", "translate_flow", "translate_failures_and_stale",
+    "panel_translate_claim",
 )
 
 
@@ -103,6 +108,7 @@ class PluginIsolationStaticTests(unittest.TestCase):
         self.assertEqual(main.count("plugins = .live()"), 1, "只有正式入口登记真实插件")
         for name in ("JiraPlugin", "TinyPNGPlugin", "TinyClient", "OCRPlugin", "VisionOCRRecognizer",
                      "JSONEditorPlugin", "FileJSONHistoryStore", "TodoPlugin", "FileTodoStore", "TodoAI",
+                     "TranslatePlugin", "TranslateAI", "TranslateText", "SystemPanelClipboard",
                      "URLSessionAITransport", "SpotlightAppCatalog", "KeychainSecretStore"):
             self.assertNotIn(name, main, f"宿主界面不得直接依赖具体插件：{name}")
         self.assertIn("plugins: PluginHost = .none()", main, "测试与隔离入口默认不带插件")
@@ -156,8 +162,42 @@ class PluginIsolationStaticTests(unittest.TestCase):
                               "chat/completions", "v1/messages"):
                 self.assertNotIn(forbidden, source, f"{path.name} 必须经全局 AI 模型配置调用：{forbidden}")
             self.assertIn("ai.complete(rule:", source, f"{path.name} 应按登记的规则调用")
-        todo = (PROJECT / "app/plugins/TodoPlugin.swift").read_text(encoding="utf-8")
-        self.assertIn("let usesAI = true", todo)
+        for name in ("TodoPlugin.swift", "TranslatePlugin.swift"):
+            source = (PROJECT / "app/plugins" / name).read_text(encoding="utf-8")
+            self.assertIn("let usesAI = true", source, f"{name} 应声明会调用全局 AI 模型")
+
+    def test_translate_keeps_text_in_memory_and_types_nothing_into_other_apps(self):
+        source = (PROJECT / "app/plugins/TranslatePlugin.swift").read_text(encoding="utf-8")
+        for forbidden in ("FileManager", "createFile", "write(to", "FileHandle", "CGEvent", "AXIsProcessTrusted",
+                          "AXUIElement", "NSAppleScript", "WKWebView", "JavaScriptCore"):
+            self.assertNotIn(forbidden, source, f"AI 翻译不写文件、不模拟按键、不加载运行时代码：{forbidden}")
+
+    def test_home_clipboard_hint_is_gated_and_never_reads_files(self):
+        host = (PROJECT / "app/plugins/PluginHost.swift").read_text(encoding="utf-8")
+        self.assertIn("guard launcher, showsClipboardImage, let board = clipboard, let target = imagePlugin else {", host,
+                      "没有启用接收图片的插件、用户关闭或不是功能入口首页时，不得访问剪贴板")
+        self.assertIn("guard count != offeredClipboard else { return }", host, "同一份剪贴板内容只读取一次")
+        self.assertIn('static let clipboardKey = "launcher.clipboardImage"', host)
+        clipboard = host[host.index("struct SystemPanelClipboard"):host.index("final class PluginHost")]
+        for forbidden in ("Data(contentsOf", "CGImageSourceCreateWithURL", "FileManager", "resourceValues",
+                          "setString", "clearContents", "writeObjects"):
+            self.assertNotIn(forbidden, clipboard, f"首页只读剪贴板，不读文件、不改写剪贴板：{forbidden}")
+        for forbidden in ("URLSession", "URLRequest", "NWConnection"):
+            self.assertNotIn(forbidden, host, f"插件框架本身不联网：{forbidden}")
+        ocr = (PROJECT / "app/plugins/OCRPlugin.swift").read_text(encoding="utf-8")
+        self.assertIn("let acceptsImages = true", ocr)
+        self.assertNotIn("TranslatePlugin", ocr, "插件之间经宿主交接，不直接引用")
+        main = (PROJECT / "app/main.swift").read_text(encoding="utf-8")
+        self.assertIn("plugins.panelDidHide()", main, "面板收起后不保留剪贴板图片")
+
+    def test_home_arrow_keys_leave_modified_and_composing_keys_to_the_text_field(self):
+        main = (PROJECT / "app/main.swift").read_text(encoding="utf-8")
+        self.assertIn("guard !composing, modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return nil }",
+                      main, "带修饰键或输入法组字期间的按键必须留给输入框")
+        self.assertIn("hasMarkedText()", main)
+        host = (PROJECT / "app/plugins/PluginHost.swift").read_text(encoding="utf-8")
+        self.assertIn("guard launcher, homeVisible, activeID == nil else { return false }", host,
+                      "只有首页（功能入口）处理方向键，进入插件后按键留给插件")
 
     def test_todo_data_stays_in_its_own_private_directory(self):
         source = (PROJECT / "app/plugins/TodoPlugin.swift").read_text(encoding="utf-8")

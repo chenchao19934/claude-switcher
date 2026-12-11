@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 import Combine
 
-// 插件框架、全局 AI 模型、最近使用的应用与各插件（Jira、TinyPNG、OCR、JSON 编辑器、待办）的隔离回归：只使用 PluginFixtures.swift 中的假实现，
+// 插件框架、全局 AI 模型、最近使用的应用、首页的方向键与剪贴板图片，以及各插件（Jira、TinyPNG、OCR、JSON 编辑器、待办、AI 翻译）的隔离回归：只使用 PluginFixtures.swift 中的假实现，
 // 不访问钥匙串、不联网、不读取真实凭据，也不启动核心脚本。
 // TinyPNG 的图片都是写在隔离临时目录里的合成字节。
 
@@ -316,6 +316,39 @@ private final class TodoFixture {
             TodoItem(id: "t4", group: "work", text: "上月复盘", done: true, created: now - 20 * day, completed: now - 10 * day),
             TodoItem(id: "t5", group: "life", text: "很久以前", done: false, created: now - 40 * day, completed: nil),
         ], hideDone: false, doneLast: false)
+    }
+}
+
+/// AI 翻译的假依赖：假模型服务、内存里的「剪贴板」与隔离偏好。
+private final class TranslateFixture {
+    let ai: AIFixture
+    let service: AIService
+    var failCopy = false
+    private(set) var copied: [String] = []
+    let suite = "claude-switcher-plugin-tests-\(UUID().uuidString)"
+    let defaults: UserDefaults
+
+    init(configured: Bool = true) throws {
+        ai = try AIFixture()
+        service = configured ? ai.ready() : ai.service()
+        guard let defaults = UserDefaults(suiteName: suite) else { throw TestFailure(description: "无法创建隔离偏好") }
+        self.defaults = defaults
+    }
+
+    deinit { defaults.removePersistentDomain(forName: suite) }
+
+    func plugin() -> TranslatePlugin {
+        TranslatePlugin(ai: service, copier: { [unowned self] text in
+            guard !self.failCopy else { return false }
+            self.copied.append(text)
+            return true
+        }, preferences: defaults)
+    }
+
+    func entered() -> TranslatePlugin {
+        let plugin = plugin()
+        plugin.activate(query: "")
+        return plugin
     }
 }
 
@@ -2743,6 +2776,423 @@ struct PluginModelTests {
                 view.performSearchResult(for: "待办")
                 try expect(host.activeID == "todo" && f.launched.count == 1 && todo.store.loads == 1, "插件优先于应用")
                 try expect(!vm.isBusy && vm.current == "?" && todo.ai.transport.calls.isEmpty, "打开应用与进入插件不得触发检查、账号切换或联网")
+
+            // MARK: 首页的方向键与剪贴板图片
+
+            case "panel_grid_moves":
+                var grid = PanelGrid()
+                try expect(grid.isEmpty && grid.move(from: nil, .down) == nil && grid.move(from: "x", .right) == nil, "没有条目时方向键不产生选择")
+                grid.add(["a", "b", "c", "d", "e", "f", "g", "h"], columns: 6)
+                grid.add([], columns: 6)
+                grid.add(["p", "q", "r"], columns: 4)
+                grid.add(["x"], columns: 0)
+                try expect(grid.rows == [["a", "b", "c", "d", "e", "f"], ["g", "h"], ["p", "q", "r"]], "各区块按每行个数折行，空区块不占行")
+                for key in [PanelKey.left, .right, .up, .down] {
+                    try expect(grid.move(from: nil, key) == "a" && grid.move(from: "gone", key) == "a", "没有选中项或它已不在列表里时选中第一个")
+                }
+                try expect(grid.move(from: "a", .right) == "b" && grid.move(from: "f", .right) == "g" && grid.move(from: "h", .right) == "p"
+                           && grid.move(from: "r", .right) == "r", "向右：行尾接到下一行开头，最后一个停住")
+                try expect(grid.move(from: "b", .left) == "a" && grid.move(from: "a", .left) == "a" && grid.move(from: "g", .left) == "f"
+                           && grid.move(from: "p", .left) == "h", "向左：行首接到上一行末尾，第一个停住")
+                try expect(grid.move(from: "a", .down) == "g" && grid.move(from: "b", .down) == "h" && grid.move(from: "e", .down) == "h"
+                           && grid.move(from: "g", .down) == "p" && grid.move(from: "h", .down) == "q" && grid.move(from: "r", .down) == "r",
+                           "向下：保持所在的列，下一行较短时落在行尾，最后一行停住")
+                try expect(grid.move(from: "a", .up) == "a" && grid.move(from: "g", .up) == "a" && grid.move(from: "h", .up) == "b"
+                           && grid.move(from: "p", .up) == "g" && grid.move(from: "r", .up) == "h", "向上：保持所在的列，第一行停住")
+                try expect(grid.move(from: "c", .enter) == "c" && grid.move(from: "c", .delete) == "c", "回车与退格不移动选择")
+            case "host_home_keys":
+                let probe = ProbePlugin(id: "probe", title: "探针")
+                let host = PluginHost(plugins: [probe], defaults: nil)
+                host.setEnabled("probe", true)
+                var keys: [PanelKey] = []
+                let subscription = host.keyRequests.sink { keys.append($0) }
+                defer { subscription.cancel() }
+                try expect(!host.handleHomeKey(.down) && !host.handleHomeKey(.enter) && keys.isEmpty, "首页没有显示时不处理按键")
+                host.homeVisible = true
+                try expect(host.handleHomeKey(.down) && host.handleHomeKey(.up) && host.handleHomeKey(.left) && host.handleHomeKey(.right)
+                           && keys == [.down, .up, .left, .right], "搜索框为空时四个方向键都移动选择")
+                try expect(!host.handleHomeKey(.enter) && !host.handleHomeKey(.delete) && keys.count == 4,
+                           "没有选中条目时回车交还给搜索框；没有剪贴板图片时退格交还给输入框")
+                host.homeQueryChanged(empty: false)
+                try expect(!host.handleHomeKey(.left) && !host.handleHomeKey(.right) && host.handleHomeKey(.down) && keys.count == 5,
+                           "搜索框里有文字且还没有选中条目时，左右键留给输入框移动光标")
+                host.select("plugin:probe")
+                try expect(host.handleHomeKey(.left) && host.handleHomeKey(.right) && host.handleHomeKey(.enter)
+                           && Array(keys.suffix(3)) == [.left, .right, .enter], "选中条目后左右键移动选择，回车打开它")
+                host.homeQueryChanged(empty: false)
+                try expect(host.selection == nil, "搜索词变化后清除选择")
+                host.select("plugin:probe")
+                host.open("probe")
+                let handled = keys.count
+                try expect(!host.handleHomeKey(.down) && !host.handleHomeKey(.enter) && keys.count == handled, "插件打开时按键全部留给插件")
+                host.close()
+                let bare = PluginHost.none()
+                bare.homeVisible = true
+                try expect(!bare.handleHomeKey(.down), "不带插件框架的宿主首页是切换器，不处理方向键")
+                _ = NSApplication.shared
+                try expect(AppDelegate.panelKey(code: 123, modifiers: [], composing: false) == .left
+                           && AppDelegate.panelKey(code: 124, modifiers: [], composing: false) == .right
+                           && AppDelegate.panelKey(code: 125, modifiers: [], composing: false) == .down
+                           && AppDelegate.panelKey(code: 126, modifiers: [], composing: false) == .up
+                           && AppDelegate.panelKey(code: 36, modifiers: [], composing: false) == .enter
+                           && AppDelegate.panelKey(code: 76, modifiers: [], composing: false) == .enter
+                           && AppDelegate.panelKey(code: 51, modifiers: [], composing: false) == .delete, "方向键、回车与退格对应首页的按键")
+                try expect(AppDelegate.panelKey(code: 123, modifiers: [.numericPad, .function], composing: false) == .left, "方向键自带的标志不算修饰键")
+                try expect(AppDelegate.panelKey(code: 123, modifiers: .option, composing: false) == nil
+                           && AppDelegate.panelKey(code: 124, modifiers: .command, composing: false) == nil
+                           && AppDelegate.panelKey(code: 124, modifiers: .shift, composing: false) == nil
+                           && AppDelegate.panelKey(code: 36, modifiers: .control, composing: false) == nil
+                           && AppDelegate.panelKey(code: 125, modifiers: [], composing: true) == nil
+                           && AppDelegate.panelKey(code: 36, modifiers: [], composing: true) == nil
+                           && AppDelegate.panelKey(code: 0, modifiers: [], composing: false) == nil,
+                           "带修饰键的按键、输入法组字期间的按键与其他按键都留给输入框")
+            case "host_clipboard_peek":
+                let f = try OCRFixture()
+                defer { f.cleanup() }
+                let ocr = f.plugin()
+                let probe = ProbePlugin(id: "probe", title: "探针")
+                let board = MemoryPanelClipboard()
+                board.putImage()
+                let host = PluginHost(plugins: [probe, ocr], defaults: f.defaults, clipboard: board)
+                host.setEnabled("probe", true)
+                host.panelWillShow()
+                try expect(board.touches == 0 && host.clip == nil && host.selection == nil && host.offersClipboardOption && host.showsClipboardImage,
+                           "没有启用接收图片的插件时不访问剪贴板")
+                host.setEnabled("ocr", true)
+                try expect(board.touches == 0, "启用插件本身不读剪贴板")
+                host.panelWillShow()
+                try expect(board.reads == 1 && host.clip?.label == "剪贴板图片" && host.clip?.thumbnail != nil && host.clipTarget?.id == "ocr"
+                           && host.selection == "plugin:ocr", "呼出面板时显示新复制的图片，并默认选中接收图片的插件")
+                try expect(f.pasteboard.touches == 0 && f.recognizer.calls.isEmpty, "OCR 插件自身在进入之前仍然不读剪贴板、不识别")
+                host.panelWillShow(); host.panelWillShow()
+                try expect(board.reads == 1, "剪贴板没有变化时不重复读取内容")
+                host.homeQueryChanged(empty: false)
+                try expect(host.selection == nil && host.clip != nil, "输入搜索词后不再默认选中，图片保留")
+                host.homeVisible = true
+                try expect(!host.handleHomeKey(.delete) && host.clip != nil, "搜索框里有文字时退格留给输入框")
+                host.homeQueryChanged(empty: true)
+                try expect(host.selection == "plugin:ocr", "清空搜索词后恢复默认选中")
+                try expect(host.handleHomeKey(.delete) && host.clip == nil && host.selection == nil && host.clipTarget == nil, "搜索框为空时退格移除图片")
+                host.panelWillShow()
+                try expect(host.clip == nil && board.reads == 1, "移除后同一份内容不再提示")
+                board.putText()
+                host.panelWillShow()
+                try expect(host.clip == nil && host.selection == nil, "剪贴板里不是图片时不提示")
+                board.putFile("截图.png")
+                host.panelWillShow()
+                try expect(host.clip?.thumbnail == nil && host.clip?.label == "截图.png" && host.selection == "plugin:ocr", "复制的图片文件只显示文件名")
+                host.panelDidHide()
+                try expect(host.clip == nil && host.selection == nil, "面板收起后不保留图片")
+                host.panelWillShow()
+                try expect(host.clip == nil, "同一份内容下次呼出时不再提示")
+                board.putImage()
+                host.panelWillShow()
+                host.open("probe")
+                try expect(host.clip != nil, "进入其他插件不影响首页的图片")
+                host.close()
+                host.open("ocr")
+                try expect(host.clip == nil && host.selection == nil, "进入接收图片的插件后，首页的提示到此为止")
+                board.putImage()
+                host.panelWillShow()
+                try expect(host.clip == nil, "该插件开着时由它自己读取剪贴板，首页不提示")
+                host.close()
+                host.panelWillShow()
+                try expect(host.clip == nil, "回到首页后也不重复提示")
+                board.putImage()
+                let touched = board.touches
+                host.setShowsClipboardImage(false)
+                host.panelWillShow()
+                try expect(board.touches == touched && host.clip == nil && f.defaults.object(forKey: PluginHost.clipboardKey) as? Bool == false,
+                           "用户关闭该选项后不访问剪贴板，并保存选择")
+                try expect(!PluginHost(plugins: [ProbePlugin(id: "probe", title: "探针")], defaults: f.defaults, clipboard: board).showsClipboardImage,
+                           "开关应在重启后保留")
+                host.setShowsClipboardImage(true)
+                host.panelWillShow()
+                try expect(host.clip != nil && host.selection == "plugin:ocr", "重新打开后提示当前剪贴板里的图片")
+                host.setEnabled("ocr", false)
+                let afterDisable = board.touches
+                host.panelWillShow()
+                try expect(host.clip == nil && board.touches == afterDisable, "停用接收图片的插件后清掉图片，不再访问剪贴板")
+                let plain = PluginHost(plugins: [f.plugin()], defaults: nil)
+                plain.setEnabled("ocr", true)
+                plain.panelWillShow()
+                try expect(plain.clip == nil && !plain.offersClipboardOption && PluginHost.none().clipboard == nil, "没有接入剪贴板的宿主不提示、不提供开关")
+            case "panel_keys_open_entries":
+                let f = try OCRFixture()
+                defer { f.cleanup() }
+                f.recognizer.result = .success([OCRSample.line("截图里的字", row: 0)])
+                f.pasteboard.put(f.shot())
+                let ocr = f.plugin()
+                let probe = ProbePlugin(id: "probe", title: "探针")
+                let board = MemoryPanelClipboard()
+                let host = PluginHost(plugins: [probe, ocr], defaults: nil, clipboard: board)
+                host.setEnabled("probe", true); host.setEnabled("ocr", true)
+                let delegate = AppDelegate(vm: VM(core: "/nonexistent/claude-switch.sh", monitorInterval: nil), plugins: host)
+                NSApplication.shared.setActivationPolicy(.accessory)
+                delegate.showMainWindow()
+                pump(0.4)
+                try expect(delegate.mainWindow?.isVisible == true && host.homeVisible && host.clip == nil && host.selection == nil,
+                           "面板显示首页；剪贴板里没有图片时没有默认选择")
+                try expect(!host.handleHomeKey(.enter), "没有选中条目时回车交还给搜索框")
+                // 首页图标依次为：Claude 切换器、探针、OCR 文字识别、管理插件、检查更新。
+                try expect(host.handleHomeKey(.right), "首页应处理方向键")
+                try spin { host.selection == "switcher" }
+                _ = host.handleHomeKey(.right)
+                try spin { host.selection == "plugin:probe" }
+                _ = host.handleHomeKey(.right)
+                try spin { host.selection == "plugin:ocr" }
+                _ = host.handleHomeKey(.left)
+                try spin { host.selection == "plugin:probe" }
+                _ = host.handleHomeKey(.down)
+                pump(0.1)
+                try expect(host.selection == "plugin:probe", "只有一行时上下键停在原处")
+                try expect(host.handleHomeKey(.enter), "选中条目后回车由首页处理")
+                try spin { host.activeID == "probe" }
+                pump(0.1)
+                try expect(probe.events == ["activate:"] && !host.homeVisible && !host.handleHomeKey(.down), "回车打开选中的插件；进入插件后按键留给插件")
+                delegate.handleEscape()
+                try spin { host.activeID == nil && host.homeVisible }
+                try expect(host.selection == nil, "回到首页后没有残留的选择")
+                delegate.hidePanel()
+                board.putImage()
+                delegate.showMainWindow()
+                pump(0.2)
+                try expect(host.clip != nil && host.selection == "plugin:ocr" && f.recognizer.calls.isEmpty, "呼出面板时显示剪贴板图片并选中 OCR，此时还不识别")
+                try expect(host.handleHomeKey(.enter), "回车进入选中的 OCR")
+                try spin { host.activeID == "ocr" && ocr.stage == .done }
+                try expect(ocr.text == "截图里的字" && host.clip == nil && f.recognizer.calls.count == 1, "进入后直接识别剪贴板里的图片")
+
+            // MARK: 插件之间交接文字
+
+            case "ocr_handoff":
+                let f = try OCRFixture()
+                defer { f.cleanup() }
+                let t = try TranslateFixture()
+                t.ai.transport.reply = "Hello"
+                f.recognizer.result = .success([OCRSample.line("你好", row: 0), OCRSample.line("世界", row: 1)])
+                let ocr = f.plugin()
+                let translate = t.plugin()
+                let probe = ProbePlugin(id: "probe", title: "探针")
+                let host = PluginHost(plugins: [probe, ocr, translate], defaults: nil, ai: t.service)
+                try expect(ocr.textTargets.isEmpty, "没有启用插件时没有交接入口")
+                host.setEnabled("ocr", true); host.setEnabled("probe", true)
+                try expect(ocr.textTargets.isEmpty && host.textTargets(excluding: "ocr").isEmpty, "没有能接收文字的插件时不显示入口")
+                host.setEnabled("translate", true)
+                try expect(ocr.textTargets == [PluginTextTarget(id: "translate", title: "AI 翻译", action: "翻译")]
+                           && host.textTargets(excluding: "translate").isEmpty, "启用翻译后 OCR 出现「翻译」入口；插件不会把文字交给自己")
+                ocr.send(to: "translate")
+                try expect(host.activeID == nil && t.ai.transport.calls.isEmpty && ocr.message.isEmpty, "进入 OCR 之前不能交接")
+                host.open("ocr")
+                ocr.send(to: "translate")
+                try expect(host.activeID == "ocr" && translate.source.isEmpty, "没有识别结果时不交接")
+                f.pasteboard.put(f.shot())
+                ocr.pollClipboard()
+                try spin { ocr.stage == .done }
+                try expect(ocr.text == "你好\n世界" && t.ai.transport.calls.isEmpty, "识别完成本身不联网")
+                try expect(!host.handOff(text: "x", from: "probe", to: "translate") && !host.handOff(text: "x", from: "ocr", to: "probe")
+                           && !host.handOff(text: "  \n", from: "ocr", to: "translate") && !host.handOff(text: "x", from: "ocr", to: "ocr")
+                           && !host.handOff(text: "x", from: "ocr", to: "missing") && host.activeID == "ocr" && translate.source.isEmpty,
+                           "只有正在使用的插件能把非空文字交给声明接收文字的其他插件")
+                ocr.text = "你好\n世界！"
+                ocr.send(to: "translate")
+                try expect(host.activeID == "translate" && translate.source == "你好\n世界！" && translate.translating,
+                           "点了入口后切到翻译并开始翻译，带上用户改过的文字")
+                try spin { !translate.translating }
+                try expect(t.ai.transport.calls.count == 1 && t.ai.transport.calls[0].user == "你好\n世界！" && translate.result == "Hello"
+                           && translate.resolved == "英文", "发给模型的只有识别出的文字")
+                try expect(ocr.text == "你好\n世界！" && ocr.stage == .done && f.pasteboard.written.isEmpty, "OCR 的结果保留，剪贴板没有被改写")
+                host.open("ocr")
+                try expect(f.recognizer.calls.count == 1, "回到 OCR 不重复识别")
+                host.setEnabled("translate", false)
+                try expect(ocr.textTargets.isEmpty, "翻译停用后入口消失")
+                ocr.send(to: "translate")
+                try expect(host.activeID == "ocr" && ocr.messageIsError && ocr.message.contains("无法把识别结果交给") && t.ai.transport.calls.count == 1,
+                           "目标已停用时交接失败并提示，不联网")
+
+            // MARK: AI 翻译
+
+            case "translate_detect":
+                try expect(TranslateText.isMostlyChinese("你好，世界") && TranslateText.isMostlyChinese("这个 API 的 response 是什么")
+                           && !TranslateText.isMostlyChinese("Hello world") && !TranslateText.isMostlyChinese("Hello 世界")
+                           && !TranslateText.isMostlyChinese("こんにちは世界") && !TranslateText.isMostlyChinese("")
+                           && !TranslateText.isMostlyChinese("123 !!!"), "按字符判断原文是否以中文为主；有假名按日文算")
+                try expect(TranslateText.resolve(TranslateText.auto, for: "你好") == TranslateText.english
+                           && TranslateText.resolve(TranslateText.auto, for: "Hello") == TranslateText.chinese
+                           && TranslateText.resolve(TranslateText.auto, for: "こんにちは") == TranslateText.chinese
+                           && TranslateText.resolve("ja", for: "你好").name == "日文"
+                           && TranslateText.resolve("unknown", for: "Hello") == TranslateText.chinese, "「自动」：中文译成英文，其余译成简体中文；指定语言时照办")
+                try expect(TranslateText.claimed("翻译 hello world") == "hello world" && TranslateText.claimed("fy 你好") == "你好"
+                           && TranslateText.claimed("  FY   Good morning ") == "Good morning", "首页的「翻译 文字」「fy 文字」带入原文")
+                try expect(TranslateText.claimed("翻译") == nil && TranslateText.claimed("翻译 ") == nil && TranslateText.claimed("fyhello") == nil
+                           && TranslateText.claimed("翻译hello") == nil && TranslateText.claimed("hello") == nil && TranslateText.claimed("") == nil,
+                           "前缀后面必须有空格与文字")
+                let ids = TranslateText.languages.map { $0.id }
+                try expect(Set(ids).count == ids.count && ids.count >= 10 && ids.allSatisfy(TranslateText.isKnown)
+                           && TranslateText.isKnown(TranslateText.auto) && !TranslateText.isKnown("xx") && !ids.contains(TranslateText.auto),
+                           "语言标识不重复")
+            case "translate_idle_no_io":
+                let f = try TranslateFixture()
+                let requests = f.ai.secrets.requests
+                let plugin = f.plugin()
+                try expect(f.service.rules.map { $0.id } == [TranslateAI.rule]
+                           && f.service.rules.allSatisfy { $0.owner == "AI 翻译" && $0.system.contains("{{target}}") && $0.template.isEmpty },
+                           "创建时只在内存里登记规则")
+                plugin.source = "你好"
+                plugin.translate(); plugin.submit(query: "hello"); plugin.submit(query: ""); plugin.receive(text: "交来的文字")
+                plugin.result = "x"; plugin.copy(); plugin.setTarget("ja"); plugin.setAutoCopy(true); plugin.cancel(); plugin.deactivate()
+                pump()
+                try expect(f.ai.transport.calls.isEmpty && f.ai.secrets.requests == requests && f.copied.isEmpty
+                           && f.defaults.object(forKey: TranslatePlugin.targetKey) == nil
+                           && f.defaults.object(forKey: TranslatePlugin.autoCopyKey) == nil, "进入插件之前不联网、不访问钥匙串、不写剪贴板、不写偏好")
+                try expect(!plugin.translating && plugin.source == "你好" && plugin.message.isEmpty && plugin.target == TranslateText.auto
+                           && !plugin.autoCopy && plugin.accepted == 0 && plugin.resolved.isEmpty && plugin.badge == nil, "进入之前不接收文字、不改选项")
+                try expect(plugin.claims(query: "翻译 hello") && plugin.claims(query: "fy 你好") && !plugin.claims(query: "翻译")
+                           && !plugin.claims(query: "hello"), "只按字面认领首页的输入")
+                let host = PluginHost(plugins: [plugin], defaults: nil, ai: f.service)
+                try expect(host.matching("翻译").isEmpty && host.matching("fy hi").isEmpty && !host.showsAI, "AI 翻译默认停用")
+                host.setEnabled("translate", true)
+                try expect(host.matching("翻译").count == 1 && host.matching("FANYI").count == 1 && host.matching("fy hi").count == 1
+                           && host.showsAI && !plugin.keepsPanelOpen && plugin.usesAI && !plugin.acceptsImages && plugin.textAction == "翻译",
+                           "启用后可按名称、关键词与「fy 文字」找到；首页出现 AI 模型入口")
+                host.open("translate")
+                try expect(f.ai.transport.calls.isEmpty && f.ai.secrets.requests == requests && plugin.source == "你好", "进入插件本身不联网、不访问钥匙串")
+            case "translate_flow":
+                let f = try TranslateFixture()
+                f.ai.transport.reply = "Hello, world"
+                let plugin = f.entered()
+                plugin.translate()
+                try expect(plugin.messageIsError && plugin.message == "请先输入要翻译的文字" && f.ai.transport.calls.isEmpty, "没有原文时不调用模型")
+                plugin.source = "  你好，世界\n"
+                plugin.translate()
+                try expect(plugin.translating && plugin.result.isEmpty && plugin.message.isEmpty && plugin.resolved == "英文", "中文原文自动译成英文")
+                try spin { !plugin.translating }
+                let first = f.ai.transport.calls[0]
+                try expect(first.host == "open.bigmodel.cn" && first.path.hasSuffix("/chat/completions") && first.user == "你好，世界"
+                           && first.system.contains("翻译成英文") && !first.system.contains("{{target}}"),
+                           "请求经全局配置发出：规则里的目标语言被替换，用户内容只有原文")
+                try expect(plugin.result == "Hello, world" && plugin.message == "已翻译为英文" && !plugin.messageIsError && f.copied.isEmpty,
+                           "应给出译文；没有打开自动复制时不写剪贴板")
+                f.ai.transport.reply = "早上好"
+                plugin.submit(query: "Good morning")
+                try expect(plugin.source == "Good morning" && plugin.accepted == 1 && plugin.resolved == "简体中文" && plugin.translating,
+                           "搜索框回车把文字作为原文并翻译；英文自动译成简体中文")
+                try spin { !plugin.translating }
+                try expect(f.ai.transport.calls.count == 2 && f.ai.transport.calls[1].system.contains("翻译成简体中文") && plugin.result == "早上好",
+                           "目标语言随原文变化")
+                plugin.submit(query: "")
+                try spin { !plugin.translating }
+                try expect(f.ai.transport.calls.count == 3 && plugin.accepted == 1 && f.ai.transport.calls[2].user == "Good morning",
+                           "搜索框为空时回车翻译原文框里的内容")
+                plugin.setTarget("ja")
+                try expect(plugin.target == "ja" && f.defaults.string(forKey: TranslatePlugin.targetKey) == "ja" && f.ai.transport.calls.count == 3,
+                           "更换目标语言只保存偏好，不自动重新翻译")
+                plugin.setTarget("xx")
+                try expect(plugin.target == "ja", "未知的语言标识被忽略")
+                f.ai.transport.reply = "おはよう"
+                plugin.translate()
+                try spin { !plugin.translating }
+                try expect(f.ai.transport.calls[3].system.contains("翻译成日文") && plugin.resolved == "日文" && plugin.message == "已翻译为日文",
+                           "按所选语言翻译")
+                plugin.result = "おはようございます"
+                plugin.copy()
+                try expect(f.copied == ["おはようございます"] && plugin.message == "已复制译文", "应复制用户修改后的译文")
+                f.failCopy = true
+                plugin.copy()
+                try expect(plugin.messageIsError && plugin.message == "无法写入剪贴板", "写入失败应提示")
+                plugin.setAutoCopy(true)
+                try expect(f.copied.count == 1 && f.defaults.bool(forKey: TranslatePlugin.autoCopyKey), "打开自动复制不应立刻改写剪贴板")
+                plugin.translate()
+                try spin { !plugin.translating }
+                try expect(plugin.messageIsError && plugin.message == "已翻译为日文，但无法写入剪贴板" && plugin.result == "おはよう", "自动复制失败时译文仍保留")
+                f.failCopy = false
+                plugin.translate()
+                try spin { !plugin.translating }
+                try expect(f.copied == ["おはようございます", "おはよう"] && plugin.message == "已翻译为日文并复制", "翻译完成后自动复制")
+                plugin.clear()
+                try expect(plugin.source.isEmpty && plugin.result.isEmpty && plugin.resolved.isEmpty && plugin.message.isEmpty && f.copied.count == 2,
+                           "清空不改动剪贴板")
+                let restored = f.plugin()
+                try expect(restored.target == TranslateText.auto && !restored.autoCopy, "进入之前不读取偏好")
+                f.ai.transport.reply = "Hi"
+                restored.activate(query: "fy 你好")
+                try expect(restored.target == "ja" && restored.autoCopy && restored.source == "你好" && restored.accepted == 1 && restored.translating,
+                           "选项在下次进入时恢复；首页带入的原文直接翻译")
+                try spin { !restored.translating }
+                try expect(f.ai.transport.calls.last?.user == "你好" && restored.result == "Hi" && f.copied.last == "Hi", "带入的原文按当前选项翻译")
+            case "translate_failures_and_stale":
+                let f = try TranslateFixture(configured: false)
+                let plugin = f.entered()
+                plugin.source = "内容"
+                plugin.translate()
+                try expect(!plugin.translating && plugin.message == AIFailure.notConfigured.message && plugin.messageIsError
+                           && f.ai.transport.calls.isEmpty && f.ai.secrets.requests == 0, "没有配置模型时提示去配置，不访问钥匙串、不联网")
+                plugin.receive(text: "交来的文字")
+                try expect(plugin.source == "交来的文字" && plugin.message == AIFailure.notConfigured.message && f.ai.transport.calls.isEmpty,
+                           "没有配置模型时，交来的文字保留在原文框里")
+                f.service.select(provider: "zhipu")
+                f.service.keyInput = "sk-synthetic"; f.service.saveKey()
+                f.ai.transport.override = { _ in .success(FakeAITransport.json(401, ["error": ["message": "bad key"]])) }
+                plugin.translate()
+                try spin { !plugin.translating }
+                try expect(plugin.message == AIFailure.unauthorized.message && plugin.messageIsError && plugin.result.isEmpty
+                           && !plugin.message.contains("sk-synthetic"), "调用失败应说明原因，且不暴露密钥")
+                f.ai.transport.override = { _ in .success(FakeAITransport.json(402, [String: String]())) }
+                plugin.translate()
+                try spin { !plugin.translating }
+                try expect(plugin.message == AIFailure.noBalance.message, "余额不足有单独的提示")
+                f.ai.transport.override = nil
+                let sent = f.ai.transport.calls.count
+                plugin.source = String(repeating: "字", count: TranslateText.maxCharacters + 1)
+                plugin.translate()
+                try expect(plugin.messageIsError && plugin.message.contains("内容过长") && f.ai.transport.calls.count == sent && !plugin.translating,
+                           "超过上限的原文不发送")
+                plugin.source = "第一段"
+                f.ai.transport.hold = true
+                f.ai.transport.reply = "first"
+                plugin.translate()
+                try expect(plugin.translating && plugin.message.isEmpty, "重新翻译时清掉上一次的错误")
+                plugin.cancel()
+                try expect(!plugin.translating, "应能取消翻译")
+                f.ai.transport.flush()
+                try expect(plugin.result.isEmpty, "取消后的回答应被丢弃")
+                plugin.translate()
+                plugin.source = "第二段"
+                f.ai.transport.reply = "second"
+                plugin.translate()
+                f.ai.transport.flush()
+                try expect(!plugin.translating && plugin.result == "second" && f.ai.transport.calls.count == sent + 3, "新的一次翻译取代进行中的那次")
+                plugin.translate()
+                plugin.deactivate()
+                try expect(!plugin.translating, "离开插件应取消进行中的翻译")
+                f.ai.transport.flush()
+                try expect(plugin.result.isEmpty && plugin.source == "第二段", "离开后到达的回答应被丢弃，原文保留")
+                plugin.translate(); plugin.copy()
+                try expect(f.ai.transport.calls.count == sent + 4 && f.copied.isEmpty, "离开后不再调用模型或写剪贴板")
+                f.ai.transport.hold = false
+                plugin.activate(query: "")
+                try expect(f.service.setRule(TranslateAI.rule, system: "译成{{target}}，口语化", template: ""), "应能修改翻译的规则")
+                plugin.translate()
+                try spin { !plugin.translating }
+                try expect(f.ai.transport.calls.last?.system == "译成英文，口语化" && plugin.result == "second", "调用时使用用户修改后的规则")
+            case "panel_translate_claim":
+                _ = NSApplication.shared
+                let t = try TranslateFixture()
+                t.ai.transport.reply = "Hello"
+                let translate = t.plugin()
+                let host = PluginHost(plugins: [translate], defaults: nil, ai: t.service)
+                let vm = VM(core: "/nonexistent/claude-switch.sh", monitorInterval: nil)
+                let view = QuickPanelView(vm: vm, onDismiss: {}, plugins: host)
+                view.performSearchResult(for: "fy 你好")
+                try expect(host.activeID == nil && t.ai.transport.calls.isEmpty, "停用的插件不能经搜索进入，也不联网")
+                host.setEnabled("translate", true)
+                view.performSearchResult(for: "翻译")
+                try expect(host.activeID == "translate" && translate.source.isEmpty && t.ai.transport.calls.isEmpty, "按名称进入时不带入文字、不联网")
+                host.close()
+                view.performSearchResult(for: "fy 你好")
+                try expect(host.activeID == "translate" && translate.source == "你好" && translate.translating, "首页输入「fy 文字」回车，带入原文并翻译")
+                try spin { !translate.translating }
+                try expect(translate.result == "Hello" && t.ai.transport.calls.count == 1 && !vm.isBusy && vm.current == "?",
+                           "翻译不触发检查或账号切换")
             default:
                 throw TestFailure(description: "未知测试场景：\(name)")
             }
