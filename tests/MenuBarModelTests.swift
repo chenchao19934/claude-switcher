@@ -82,6 +82,7 @@ private final class StubPlugin: SwitcherPlugin {
 private func launcherHost() -> PluginHost {
     let host = PluginHost(plugins: [StubPlugin()], defaults: nil)
     host.setEnabled("stub", true)
+    host.setEnabled(PluginHost.switcherID, true)
     return host
 }
 
@@ -1373,12 +1374,29 @@ struct MenuBarModelTests {
                 try f.idle(vm)
                 pump(0.3)
                 try f.idle(vm)
-                try expect(f.calls == ["status"], "没有启用插件时启动同样不做 14 项检查，只读取本机账号状态")
+                try expect(f.calls.isEmpty && !host.switcherEnabled, "首次启动不读账号或检查环境")
                 try expect(vm.phase == .idle && delegate.mainWindow?.isVisible == true, "面板应显示且状态为待检查")
+                _ = host.handleHomeKey(.right)
+                try spin { host.selection == "manager" }
+                _ = host.handleHomeKey(.right)
+                try spin { host.selection == "update" }
+                _ = host.handleHomeKey(.right)
+                try expect(host.selection == "update", "默认首页只应有管理插件和检查更新")
+                let view = QuickPanelView(vm: vm, onDismiss: {}, plugins: host)
+                for search in ["切换器", "B", "检查设置", "TUN", "一键修复", "设备体检"] {
+                    view.performSearchResult(for: search)
+                }
+                vm.showSwitcherRequest = true
+                delegate.recheckFromMenu()
+                pump(0.3)
+                try expect(f.calls.isEmpty && !vm.showSwitcherRequest && !vm.isBusy, "停用时搜索和菜单不能触发切换器操作")
+                host.setEnabled(PluginHost.switcherID, true)
+                pump(0.1)
+                try expect(host.switcherEnabled && f.calls.isEmpty, "仅启用不自动检查")
                 vm.showSwitcherRequest = true
                 try spin { f.calls.contains("checkdetail") }
                 try f.idle(vm)
-                try expect(f.calls == ["status", "checkdetail", "get-client", "status"] && vm.phase == .ready && !vm.showSwitcherRequest,
+                try expect(f.calls == ["checkdetail", "get-client", "status"] && vm.phase == .ready && !vm.showSwitcherRequest,
                            "进入「Claude 切换器」时才做完整检查")
                 pump(0.2)
                 delegate.handleEscape()
@@ -1386,13 +1404,13 @@ struct MenuBarModelTests {
                 try expect(delegate.mainWindow?.isVisible == true, "在切换器页面按 Esc 应先回到首页")
                 delegate.handleEscape()
                 try expect(delegate.mainWindow?.isVisible == false, "回到首页后 Esc 收起面板")
-                let view = QuickPanelView(vm: vm, onDismiss: {}, plugins: host)
+                host.setEnabled(PluginHost.switcherID, false)
                 view.performSearchResult(for: "stub")
                 pump(0.1)
                 try expect(host.activeID == nil, "停用的插件不能经搜索进入")
                 view.performSearchResult(for: "快捷键")
                 try spin { f.updateCalls == ["check"] && !vm.checkingUpdate }
-                try expect(f.calls.count == 4, "搜索「快捷键」进入「检查更新」页，只做只读的版本检查，不触发环境检查")
+                try expect(f.calls.count == 3, "搜索「快捷键」进入「检查更新」页，只做只读的版本检查，不触发环境检查")
                 try expect(QuickPanelView.listedActionTitles(launcher: true).contains("检查更新") == false,
                            "「检查更新」是首页上的全局入口")
             case "launcher_classic_unchanged":

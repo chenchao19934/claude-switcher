@@ -22,7 +22,7 @@ final class FixtureDelegate: AppDelegate {
     /// 假 Jira、假 TinyPNG、本机 OCR、JSON 编辑器、待办与 AI 翻译（配假模型服务）：内存数据与内存凭据，不访问钥匙串、不联网、不保存偏好。
     /// OCR 使用真实的本机识别与系统剪贴板（图片不离开本机）；JSON 历史只在内存里，不读写真实的历史文件。
     /// 首页会像正式 App 一样读取系统剪贴板里的图片（只生成缩略图，放在内存里），方便预览「复制图片后呼出面板」的效果。
-    /// `enabled` 为假时插件全部停用、「最近使用的应用」关闭，即首次安装的样子：首页只有「Claude 切换器」「管理插件」「检查更新」。
+    /// `enabled` 为假时插件全部停用、「最近使用的应用」关闭，即首次安装的样子：首页只有「管理插件」「检查更新」。
     private static func demoPlugins(enabled: Bool) -> PluginHost {
         let store = MemoryJiraCredentialStore(JiraCredentials(site: "https://demo.atlassian.net",
                                                               email: "demo@example.com", token: "demo"))
@@ -34,9 +34,11 @@ final class FixtureDelegate: AppDelegate {
         let jira = JiraPlugin(store: store, transport: transport, environment: [:], preferences: nil,
                               opener: { print("DEMO open: \($0.absoluteString)"); fflush(stdout) })
         let ai = demoAI()
-        let host = PluginHost(plugins: [jira, demoTinyPNG(), demoOCR(), demoJSON(), demoTodo(ai), demoTranslate(ai)],
+        let host = PluginHost(plugins: [jira, demoTinyPNG(), demoOCR(), ImageConvertPlugin(io: MemoryConversion().io), demoJSON(), demoTodo(ai), demoTranslate(ai)],
                               defaults: nil, ai: ai, apps: demoApps(enabled: enabled), clipboard: SystemPanelClipboard())
         guard enabled else { return host }
+        host.setEnabled(PluginHost.switcherID, true)
+        host.setEnabled("image-convert", true)
         host.setEnabled(jira.id, true)
         host.setEnabled("tinypng", true)
         host.setEnabled("ocr", true)
@@ -90,13 +92,11 @@ final class FixtureDelegate: AppDelegate {
         })
     }
 
-    /// AI 翻译：经假模型服务「翻译」，选项不保存到偏好；复制译文会写入真实的系统剪贴板。
+    /// AI 翻译：假模型、内存剪贴板与临时偏好。
     private static func demoTranslate(_ ai: AIService) -> TranslatePlugin {
-        TranslatePlugin(ai: ai, copier: { text in
-            let board = NSPasteboard.general
-            board.clearContents()
-            return board.setString(text, forType: .string)
-        }, preferences: nil)
+        let board = MemoryTranslateClipboard()
+        board.text = "A small step forward."
+        return TranslatePlugin(ai: ai, copier: { board.text = $0; return true }, preferences: nil, clipboard: board)
     }
 
     /// 最近使用的应用：写死的示例清单，不查询聚焦索引；点开只打印，不启动任何应用。

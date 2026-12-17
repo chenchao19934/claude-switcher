@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 //
 // 边界（新增插件时必须保持）：
 //   · 插件拿不到 VM、核心脚本、账号存档或守护进程，宿主只交给它一个搜索词绑定；
-//   · 插件默认全部停用，全部停用时快捷面板与接入插件框架前完全一致；
+//   · 插件默认全部停用，全部停用时首页只保留管理插件和检查更新；
 //   · 用户进入插件之前，插件不得读取凭据、访问钥匙串或发起网络请求；
 //   · 插件不得写客户端日志或诊断包，也不得影响 14 项检查、账号切换与更新流程；
 //   · 业务数据默认只放内存。确需跨次保留时，只写该插件在 Application Support 下的专属文件
@@ -58,6 +58,12 @@ protocol SwitcherPlugin: AnyObject {
     func claims(query: String) -> Bool
     /// 用户进入插件。query 为从首页带入的搜索词，可能为空。
     func activate(query: String)
+    /// 从首页的图片提示进入时才接收图片；会自行读取的插件无需实现。
+    func acceptClipboardImage()
+    /// 有明确的文字来源时，跳过自动填充。
+    func activateForHandoff()
+    /// 插件还开着，面板重新呼出。
+    func resume()
     /// 用户在插件搜索框内按下回车。
     func submit(query: String)
     /// 用户离开插件。
@@ -80,6 +86,9 @@ extension SwitcherPlugin {
         set {}
     }
     func claims(query: String) -> Bool { false }
+    func acceptClipboardImage() {}
+    func activateForHandoff() { activate(query: "") }
+    func resume() {}
     func submit(query: String) {}
     func deactivate() {}
     func flush() {}
@@ -206,6 +215,10 @@ struct SystemPanelClipboard: PanelClipboard {
 }
 
 final class PluginHost: ObservableObject {
+    /// 内置切换器共用启用清单。它的页面和安全操作由宿主呈现，不把权限交给普通插件。
+    static let switcherID = "switcher"
+    var switcherEnabled: Bool { !launcher || isEnabled(Self.switcherID) }
+
     static let enabledKey = "enabledPlugins"
     /// 「首页显示剪贴板里的图片」开关；默认打开，只在启用了接收图片的插件时才起作用。
     static let clipboardKey = "launcher.clipboardImage"
@@ -251,7 +264,8 @@ final class PluginHost: ObservableObject {
         self.ai = ai
         self.apps = apps
         self.clipboard = clipboard
-        let known = Set(plugins.map { $0.id })
+        var known = Set(plugins.map { $0.id })
+        if !plugins.isEmpty { known.insert(Self.switcherID) }
         enabledIDs = Set(defaults?.stringArray(forKey: Self.enabledKey) ?? []).intersection(known)
         showsClipboardImage = defaults?.object(forKey: Self.clipboardKey) as? Bool ?? true
         for plugin in plugins {
@@ -271,7 +285,7 @@ final class PluginHost: ObservableObject {
     /// 正式运行时的插件清单。新增插件在此登记。
     static func live() -> PluginHost {
         let ai = AIService.live()
-        return PluginHost(plugins: [JiraPlugin.live(), TinyPNGPlugin.live(), OCRPlugin.live(), JSONEditorPlugin.live(),
+        return PluginHost(plugins: [JiraPlugin.live(), TinyPNGPlugin.live(), OCRPlugin.live(), ImageConvertPlugin.live(), JSONEditorPlugin.live(),
                                     TodoPlugin.live(ai: ai), TranslatePlugin.live(ai: ai)],
                           defaults: .standard, ai: ai, apps: RecentApps.live(), clipboard: SystemPanelClipboard())
     }
@@ -287,7 +301,7 @@ final class PluginHost: ObservableObject {
     func isEnabled(_ id: String) -> Bool { enabledIDs.contains(id) }
 
     func setEnabled(_ id: String, _ enabled: Bool) {
-        guard plugin(id) != nil, isEnabled(id) != enabled else { return }
+        guard plugin(id) != nil || (launcher && id == Self.switcherID), isEnabled(id) != enabled else { return }
         if enabled {
             enabledIDs.insert(id)
         } else {
@@ -309,14 +323,16 @@ final class PluginHost: ObservableObject {
 
     /// 停用的插件不能被打开；返回是否已进入插件。
     @discardableResult
-    func open(_ id: String, query: String = "") -> Bool {
+    func open(_ id: String, query: String = "", forHandoff: Bool = false) -> Bool {
         guard isEnabled(id), let target = plugin(id) else { return false }
         if let current = active, current.id != id { current.deactivate() }
         self.query = query
         activeID = id
         // 接收图片的插件进入后自己读取剪贴板，首页的提示到此为止。
+        let hasImage = target.acceptsImages && clip != nil && query.isEmpty && offeredClipboard == clipboard?.changeCount
         if target.acceptsImages { dropClip() }
-        target.activate(query: query)
+        if forHandoff { target.activateForHandoff() } else { target.activate(query: query) }
+        if hasImage { target.acceptClipboardImage() }
         return true
     }
 
@@ -332,7 +348,7 @@ final class PluginHost: ObservableObject {
     }
 
     /// 首页是否为功能入口。带了插件框架就是（正式 App 始终如此，首次安装也一样），与是否启用了插件无关：
-    /// 「Claude 切换器」「管理插件」「检查更新」常驻首页，启用的插件并列其后。
+    /// 「管理插件」「检查更新」常驻首页，内置切换器和其他插件按需启用。
     /// 不带任何插件的宿主（隔离测试使用）保持原来的切换器首页。
     var launcher: Bool { !plugins.isEmpty }
 
@@ -340,6 +356,7 @@ final class PluginHost: ObservableObject {
     /// 启用了接收图片的插件时看一眼剪贴板。其余情况什么也不做（不查询、不读文件、不读剪贴板）。
     func panelWillShow() {
         guard launcher else { return }
+        active?.resume()
         apps?.refresh()
         peekClipboard()
     }
@@ -455,7 +472,7 @@ final class PluginHost: ObservableObject {
     @discardableResult
     func handOff(text: String, from source: String, to id: String) -> Bool {
         guard activeID == source, id != source, let target = plugin(id), target.textAction != nil,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, open(id) else { return false }
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, open(id, forHandoff: true) else { return false }
         target.receive(text: text)
         return true
     }
@@ -563,12 +580,17 @@ struct PluginManagerView: View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 5) {
                 Text("插件").font(.system(size: 18, weight: .semibold)).foregroundColor(ClaudeTheme.ink)
-                Text("插件是独立的附加功能，默认全部停用。停用的插件不会读取凭据、访问文件或联网，也不影响环境检查与账号切换。")
+                Text("默认全部停用。启用后可在首页打开，停用后从首页和搜索中移除。")
                     .font(.system(size: 11)).foregroundColor(ClaudeTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if host.plugins.isEmpty {
                 Text("当前版本没有可用的插件").font(.system(size: 12)).foregroundColor(ClaudeTheme.muted)
+            } else {
+                option(icon: "shield.lefthalf.filled", title: "Claude 切换器",
+                       detail: "检查环境、切换账号。停用隐藏相关入口，后台安全监测和守护进程继续运行。") {
+                    controls(PluginHost.switcherID, title: "Claude 切换器")
+                }
             }
             ForEach(host.plugins.map { $0.id }, id: \.self) { id in
                 if let plugin = host.plugin(id) { row(plugin) }
@@ -624,30 +646,19 @@ struct PluginManagerView: View {
     }
 
     private func row(_ plugin: SwitcherPlugin) -> some View {
-        let enabled = host.isEnabled(plugin.id)
-        return HStack(spacing: 12) {
-            Image(systemName: plugin.icon)
-                .font(.system(size: 17))
-                .foregroundColor(ClaudeTheme.ink)
-                .frame(width: 38, height: 38)
-                .background(ClaudeTheme.iconWell)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(plugin.title).font(.system(size: 13, weight: .medium)).foregroundColor(ClaudeTheme.ink)
-                Text(plugin.summary).font(.system(size: 11)).foregroundColor(ClaudeTheme.muted)
-            }
-            Spacer()
-            if enabled {
-                Button("打开") { open(plugin.id) }.controlSize(.small)
-            }
-            Toggle("启用\(plugin.title)", isOn: Binding(
-                get: { host.isEnabled(plugin.id) },
-                set: { host.setEnabled(plugin.id, $0) }
-            ))
-            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+        option(icon: plugin.icon, title: plugin.title, detail: plugin.summary) {
+            controls(plugin.id, title: plugin.title)
         }
-        .padding(13).background(ClaudeTheme.card)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(ClaudeTheme.cardBorder))
+    }
+
+    @ViewBuilder private func controls(_ id: String, title: String) -> some View {
+        if host.isEnabled(id) {
+            Button("打开") { open(id) }.controlSize(.small)
+        }
+        Toggle("启用" + title, isOn: Binding(
+            get: { host.isEnabled(id) },
+            set: { host.setEnabled(id, $0) }
+        ))
+        .labelsHidden().toggleStyle(.switch).controlSize(.small)
     }
 }

@@ -31,6 +31,104 @@ struct TodoItem: Codable, Equatable, Identifiable {
     let created: Double
     /// 完成时间；未完成时为 nil。
     var completed: Double?
+    var styles: [TodoSpan]? = nil
+}
+
+/// 仅保存允许的样式和 UTF-16 区间。原文仍是普通字符串，旧记录没有样式字段。
+struct TodoSpan: Codable, Equatable {
+    let start: Int
+    let length: Int
+    let flags: Int
+
+    enum Style: Int, CaseIterable {
+        case bold = 1, italic = 2, underline = 4, strike = 8
+
+        var icon: String {
+            switch self {
+            case .bold: return "bold"
+            case .italic: return "italic"
+            case .underline: return "underline"
+            case .strike: return "strikethrough"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .bold: return "粗体"
+            case .italic: return "斜体"
+            case .underline: return "下划线"
+            case .strike: return "删除线"
+            }
+        }
+    }
+
+    typealias Attributes = [NSAttributedString.Key: Any]
+
+    static func flags(_ attributes: Attributes) -> Int {
+        let traits = (attributes[.font] as? NSFont)?.fontDescriptor.symbolicTraits ?? []
+        var value = 0
+        if traits.contains(.bold) { value |= Style.bold.rawValue }
+        if traits.contains(.italic) || ((attributes[.obliqueness] as? NSNumber)?.doubleValue ?? 0) != 0 {
+            value |= Style.italic.rawValue
+        }
+        if (attributes[.underlineStyle] as? NSNumber)?.intValue ?? 0 != 0 { value |= Style.underline.rawValue }
+        if (attributes[.strikethroughStyle] as? NSNumber)?.intValue ?? 0 != 0 { value |= Style.strike.rawValue }
+        return value
+    }
+
+    static func attributes(_ flags: Int) -> Attributes {
+        let bold = flags & Style.bold.rawValue != 0
+        var result: Attributes = [.font: NSFont.systemFont(ofSize: 13, weight: bold ? .bold : .regular),
+                                  .foregroundColor: NSColor(ClaudeTheme.ink)]
+        if flags & Style.italic.rawValue != 0 { result[.obliqueness] = 0.2 }
+        if flags & Style.underline.rawValue != 0 { result[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+        if flags & Style.strike.rawValue != 0 { result[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        return result
+    }
+
+    static func extract(_ text: NSAttributedString) -> [TodoSpan]? {
+        var spans: [TodoSpan] = []
+        text.enumerateAttributes(in: NSRange(location: 0, length: text.length)) { attributes, range, _ in
+            let value = flags(attributes)
+            if value != 0 { spans.append(TodoSpan(start: range.location, length: range.length, flags: value)) }
+        }
+        return spans.isEmpty ? nil : spans
+    }
+}
+
+extension TodoItem {
+    private func forEachStyle(_ apply: (NSRange, Int) -> Void) {
+        guard let styles = styles else { return }
+        let count = text.utf16.count
+        var end = 0
+        for span in styles {
+            guard span.start >= end, span.start < count, span.length > 0, span.length <= count - span.start else { continue }
+            let range = NSRange(location: span.start, length: span.length)
+            guard Range(range, in: text) != nil else { continue }
+            apply(range, span.flags)
+            end = NSMaxRange(range)
+        }
+    }
+
+    var editableText: NSAttributedString {
+        let value = NSMutableAttributedString(string: text, attributes: TodoSpan.attributes(0))
+        forEachStyle { value.setAttributes(TodoSpan.attributes($1), range: $0) }
+        return value
+    }
+
+    var displayText: AttributedString {
+        var value = AttributedString(text)
+        forEachStyle { range, flags in
+            guard let slice = Range(range, in: value) else { return }
+            var font = Font.system(size: 12)
+            if flags & TodoSpan.Style.bold.rawValue != 0 { font = font.bold() }
+            if flags & TodoSpan.Style.italic.rawValue != 0 { font = font.italic() }
+            value[slice].font = font
+            if flags & TodoSpan.Style.underline.rawValue != 0 { value[slice].underlineStyle = .single }
+            if flags & TodoSpan.Style.strike.rawValue != 0 { value[slice].strikethroughStyle = .single }
+        }
+        return value
+    }
 }
 
 struct TodoData: Codable, Equatable {
@@ -87,7 +185,8 @@ struct FileTodoStore: TodoStore {
         let directory = url.deletingLastPathComponent()
         guard (try? manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])) != nil,
-              let bytes = try? JSONEncoder().encode(File(version: 1, data: data)) else { return false }
+              let bytes = try? JSONEncoder().encode(File(version: 1, data: data)),
+              bytes.count <= Self.maxFileBytes else { return false }
         // 先以仅本人可读写的权限写临时文件，再原子替换。
         let temp = directory.appendingPathComponent(".todos-\(UUID().uuidString).tmp")
         guard manager.createFile(atPath: temp.path, contents: bytes, attributes: [.posixPermissions: 0o600]) else {
@@ -237,9 +336,9 @@ final class TodoPlugin: ObservableObject, SwitcherPlugin {
 
     let id = "todo"
     let title = "待办"
-    let summary = "按分组记录待办；可用 AI 把文字拆成待办，或生成日报、周报、月报"
+    let summary = "按分组记录多行富文本待办；可用 AI 把文字拆成待办，或生成日报、周报、月报"
     let icon = "checkmark.square"
-    let keywords = "todo 待办 任务 清单 备忘 日报 周报 月报 ai"
+    let keywords = "todo 待办 富文本 任务 清单 备忘 日报 周报 月报 ai"
     let searchPlaceholder = "搜索任务，回车添加为新任务…"
     let usesAI = true
     var onChange: (() -> Void)?
@@ -457,6 +556,30 @@ final class TodoPlugin: ObservableObject, SwitcherPlugin {
         guard loaded, !text.isEmpty, let index = items.firstIndex(where: { $0.id == id }) else { return false }
         guard items[index].text != text else { return true }
         items[index].text = text
+        items[index].styles = nil
+        persist()
+        return true
+    }
+
+    /// 快速添加仍为单行；富文本编辑保留换行，超长时让用户修改，避免截断样式区间。
+    @discardableResult
+    func saveRich(_ content: NSAttributedString, editing id: String?) -> Bool {
+        guard loaded else { return false }
+        let text = content.string
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return show("请输入任务内容", error: true) }
+        guard text.count <= Self.maxText, text.utf8.count <= 16 * 1024, !content.containsAttachments else {
+            return show("仅支持最多 500 字的富文本，请移除附件或缩短内容", error: true)
+        }
+        let styles = TodoSpan.extract(content)
+        if let id = id {
+            guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+            items[index].text = text
+            items[index].styles = styles
+        } else {
+            guard items.count < Self.maxItems else { return show("任务已达上限，请先清理已完成的任务", error: true) }
+            items.insert(TodoItem(id: makeID(), group: selected, text: text, done: false,
+                                  created: now().timeIntervalSince1970, completed: nil, styles: styles), at: 0)
+        }
         persist()
         return true
     }
@@ -713,8 +836,7 @@ struct TodoPluginView: View {
     @State private var newTask = ""
     @State private var newGroup = ""
     @State private var addingGroup = false
-    @State private var editing: String?
-    @State private var editText = ""
+    @State private var editor: TodoDraft?
     @State private var renaming: String?
     @State private var renameText = ""
 
@@ -758,7 +880,7 @@ struct TodoPluginView: View {
 
     private var listMode: some View {
         HStack(alignment: .top, spacing: 16) {
-            sidebar.frame(width: 178)
+            sidebar.frame(width: 178).disabled(editor != nil)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(plugin.current?.name ?? "").font(.system(size: 16, weight: .semibold))
@@ -769,23 +891,57 @@ struct TodoPluginView: View {
                         Button("取消") { plugin.cancelConfirm() }.controlSize(.small)
                     }
                 }
-                HStack(spacing: 8) {
-                    TextField("添加任务，回车保存", text: $newTask)
-                        .textFieldStyle(.roundedBorder).font(.system(size: 12))
-                        .onSubmit(addTask)
-                    Button("添加", action: addTask).controlSize(.small)
-                        .disabled(newTask.trimmingCharacters(in: .whitespaces).isEmpty)
+                if let draft = editor {
+                    composer(draft)
+                } else {
+                    HStack(spacing: 8) {
+                        TextField("添加任务，回车保存", text: $newTask)
+                            .textFieldStyle(.roundedBorder).font(.system(size: 12))
+                            .onSubmit(addTask)
+                        Button("富文本") { editor = TodoDraft(item: nil, text: newTask) }.controlSize(.small)
+                            .help("换行、加粗、斜体、下划线和删除线")
+                        Button("添加", action: addTask).controlSize(.small)
+                            .disabled(newTask.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    let rows = plugin.visible(query)
+                    if rows.isEmpty {
+                        Text(query.trimmingCharacters(in: .whitespaces).isEmpty ? "这个分组里还没有任务" : "没有匹配的任务，回车可把搜索词添加为新任务")
+                            .font(.system(size: 12)).foregroundColor(ClaudeTheme.muted)
+                            .frame(maxWidth: .infinity).padding(.vertical, 26)
+                    }
+                    ForEach(rows) { item in taskRow(item) }
                 }
-                let rows = plugin.visible(query)
-                if rows.isEmpty {
-                    Text(query.trimmingCharacters(in: .whitespaces).isEmpty ? "这个分组里还没有任务" : "没有匹配的任务，回车可把搜索词添加为新任务")
-                        .font(.system(size: 12)).foregroundColor(ClaudeTheme.muted)
-                        .frame(maxWidth: .infinity).padding(.vertical, 26)
-                }
-                ForEach(rows) { item in taskRow(item) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func composer(_ draft: TodoDraft) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                ForEach(TodoSpan.Style.allCases, id: \.rawValue) { style in
+                    Button { draft.view.toggle(style) } label: { Image(systemName: style.icon).frame(width: 16) }
+                        .help(style.title).accessibilityLabel(style.title)
+                }
+                Button("清除格式") { draft.view.toggle(nil) }
+                Spacer()
+                Text("最多 500 字").font(.caption).foregroundColor(ClaudeTheme.muted)
+            }
+            TodoTextArea(view: draft.view).frame(height: 130)
+                .background(ClaudeTheme.card).clipShape(RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(ClaudeTheme.cardBorder))
+            HStack {
+                Text("回车换行 · ⌘↩ 保存").font(.caption).foregroundColor(ClaudeTheme.muted)
+                Spacer()
+                Button("取消") { editor = nil }
+                Button("保存") {
+                    guard !draft.view.hasMarkedText(), plugin.saveRich(draft.view.attributedString(), editing: draft.id) else { return }
+                    if draft.id == nil { newTask = "" }
+                    editor = nil
+                }
+                .keyboardShortcut(.return, modifiers: .command).buttonStyle(.borderedProminent).tint(ClaudeTheme.accent)
+            }
+        }.controlSize(.small)
     }
 
     private func addTask() {
@@ -865,27 +1021,18 @@ struct TodoPluginView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(item.done ? "标记为未完成" : "标记为已完成")
-            if editing == item.id {
-                TextField("任务内容", text: $editText)
-                    .textFieldStyle(.roundedBorder).font(.system(size: 12))
-                    .onSubmit {
-                        if plugin.edit(item.id, text: editText) { editing = nil }
-                    }
-                    .onExitCommand { editing = nil }
-            } else {
-                Text(item.text).font(.system(size: 12))
-                    .strikethrough(item.done)
-                    .foregroundColor(item.done ? ClaudeTheme.muted : ClaudeTheme.ink)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            Text(item.displayText).font(.system(size: 12))
+                .strikethrough(item.done)
+                .foregroundColor(item.done ? ClaudeTheme.muted : ClaudeTheme.ink)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             if plugin.removingItem == item.id {
                 Button("确认删除") { plugin.remove(item.id) }.controlSize(.small)
                 Button("取消") { plugin.cancelConfirm() }.controlSize(.small)
-            } else if editing != item.id {
+            } else {
                 Menu {
-                    Button("编辑") { editText = item.text; editing = item.id }
+                    Button("编辑富文本") { editor = TodoDraft(item: item) }
                     if plugin.groups.count > 1 {
                         Menu("移动到") {
                             ForEach(plugin.groups.filter { $0.id != item.group }) { group in
@@ -1027,5 +1174,97 @@ struct TodoPluginView: View {
                 }
             }
         }
+    }
+}
+
+/// 原生多行编辑器。仅接受文字，粘贴时丢弃附件、链接、颜色等非白名单属性。
+final class TodoTextView: NSTextView {
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] { [.rtf, .string] }
+
+    override func readSelection(from pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        let content: NSAttributedString
+        if type == .rtf, let data = pasteboard.data(forType: .rtf), data.count <= 512 * 1024,
+           let value = NSAttributedString(rtf: data, documentAttributes: nil) {
+            content = value
+        } else if let plain = pasteboard.string(forType: .string) {
+            content = NSAttributedString(string: plain, attributes: typingAttributes)
+        } else { return false }
+        guard content.length <= 64 * 1024, !content.containsAttachments else { return false }
+        let cleaned = NSMutableAttributedString(string: content.string)
+        content.enumerateAttributes(in: NSRange(location: 0, length: content.length)) { attributes, range, _ in
+            cleaned.setAttributes(TodoSpan.attributes(TodoSpan.flags(attributes)), range: range)
+        }
+        let range = selectedRange()
+        guard let storage = textStorage, shouldChangeText(in: range, replacementString: cleaned.string) else { return false }
+        storage.replaceCharacters(in: range, with: cleaned)
+        didChangeText()
+        setSelectedRange(NSRange(location: range.location + cleaned.length, length: 0))
+        return true
+    }
+
+    func toggle(_ style: TodoSpan.Style?) {
+        guard !hasMarkedText(), let storage = textStorage else { return }
+        window?.makeFirstResponder(self)
+        let range = selectedRange()
+        let flag = style?.rawValue ?? 0
+        if range.length == 0 {
+            typingAttributes = TodoSpan.attributes(flag == 0 ? 0 : TodoSpan.flags(typingAttributes) ^ flag)
+            return
+        }
+        let selected = storage.attributedSubstring(from: range)
+        let changed = NSMutableAttributedString(attributedString: selected)
+        let adding = TodoSpan.flags(selected.attributes(at: 0, effectiveRange: nil)) & flag == 0
+        selected.enumerateAttributes(in: NSRange(location: 0, length: selected.length)) { attributes, part, _ in
+            let old = TodoSpan.flags(attributes)
+            let value = flag == 0 ? 0 : (adding ? old | flag : old & ~flag)
+            changed.setAttributes(TodoSpan.attributes(value), range: part)
+        }
+        // insertText 会合并旧样式，清除格式必须替换选区内的全部属性。
+        guard shouldChangeText(in: range, replacementString: nil) else { return }
+        storage.replaceCharacters(in: range, with: changed)
+        didChangeText()
+        setSelectedRange(range)
+    }
+}
+
+private struct TodoTextArea: NSViewRepresentable {
+    let view: NSTextView
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = view
+        DispatchQueue.main.async { [weak view] in view?.window?.makeFirstResponder(view) }
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {}
+}
+
+struct TodoDraft {
+    let id: String?
+    let view = TodoTextView(frame: .zero)
+
+    init(item: TodoItem?, text: String = "") {
+        id = item?.id
+        view.isRichText = true
+        view.importsGraphics = false
+        view.allowsUndo = true
+        view.isAutomaticLinkDetectionEnabled = false
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.drawsBackground = false
+        view.textContainerInset = NSSize(width: 5, height: 7)
+        view.isHorizontallyResizable = false
+        view.isVerticallyResizable = true
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        view.setAccessibilityLabel("富文本任务内容")
+        let content = item?.editableText ?? NSAttributedString(string: text, attributes: TodoSpan.attributes(0))
+        view.textStorage?.setAttributedString(content)
+        view.setSelectedRange(NSRange(location: content.length, length: 0))
+        if content.length == 0 { view.typingAttributes = TodoSpan.attributes(0) }
     }
 }

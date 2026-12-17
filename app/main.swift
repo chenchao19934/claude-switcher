@@ -172,13 +172,15 @@ final class VM: ObservableObject {
             && (!installingUpdate || updateRestartRequested)
     }
 
-    /// audit 为 false 时启动不做 14 项检查（首页为插件入口时使用），只读取本机账号状态；
+    /// audit 为 false 时启动不做 14 项检查（首页为插件入口时使用），仅启用切换器时读取本机账号状态；
     /// 进入「Claude 切换器」时由 auditIfStale 补做。后台监测与唤醒采样不受影响。
-    func start(audit: Bool = true) {
+    func start(audit: Bool = true, loadAccounts: Bool = true) {
         guard !started else { return }
         started = true
         if audit {
             refresh()
+        } else if !loadAccounts {
+            phase = .idle
         } else if coreAvailable() {
             phase = .idle
             refreshAccountStatus()
@@ -1702,6 +1704,13 @@ private enum QuickPanelPage: String {
     case plugins = "插件管理"
     /// 插件共用的 AI 模型配置（服务商、密钥与各插件的调用规则）。
     case models = "AI 模型"
+
+    var requiresSwitcher: Bool {
+        switch self {
+        case .home, .update, .plugins, .plugin, .models: return false
+        default: return true
+        }
+    }
 }
 
 private enum QuickPanelAction: String, CaseIterable {
@@ -1798,12 +1807,13 @@ struct QuickPanelView: View {
     }
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    /// 首页是功能入口：「Claude 切换器」「管理插件」「检查更新」常驻，启用的插件并列其后；
+    /// 首页是功能入口：「管理插件」「检查更新」常驻，内置切换器和其他插件按需启用；
     /// 首次安装、没有启用任何插件时也是如此。只有不带插件框架的宿主才是原来的切换器首页。
     private var launcher: Bool { plugins.launcher }
     private var matchingAccounts: [String] { accountsMatching(term) }
     private func accountsMatching(_ term: String) -> [String] {
-        VM.accountLetters.filter { account in
+        guard plugins.switcherEnabled else { return [] }
+        return VM.accountLetters.filter { account in
             if term.isEmpty { return true }
             if term.count == 1 && "ABCD".localizedCaseInsensitiveContains(term) {
                 return account.caseInsensitiveCompare(term) == .orderedSame
@@ -1817,11 +1827,15 @@ struct QuickPanelView: View {
         return actionsMatching(term).filter { listed.contains($0) }
     }
     private func actionsMatching(_ term: String) -> [QuickPanelAction] {
-        QuickPanelAction.allCases.filter { term.isEmpty || ($0.title + " " + $0.keywords).localizedCaseInsensitiveContains(term) }
+        QuickPanelAction.allCases.filter {
+            ($0 == .update || plugins.switcherEnabled) &&
+                (term.isEmpty || ($0.title + " " + $0.keywords).localizedCaseInsensitiveContains(term))
+        }
     }
     private var matchingChecks: [CheckRow] { checksMatching(term) }
     private func checksMatching(_ term: String) -> [CheckRow] {
-        vm.rows.filter { term.isEmpty || ($0.name + " " + $0.detail).localizedCaseInsensitiveContains(term) }
+        guard plugins.switcherEnabled else { return [] }
+        return vm.rows.filter { term.isEmpty || ($0.name + " " + $0.detail).localizedCaseInsensitiveContains(term) }
     }
     private var summaryColor: Color {
         if vm.phase == .failed { return ClaudeTheme.error }
@@ -1858,7 +1872,7 @@ struct QuickPanelView: View {
                     if let id = id { proxy.scrollTo(id) }
                 }
             }
-            footer
+            if page != .home || plugins.switcherEnabled { footer }
         }
         .frame(width: 760, height: 560)
         .background(ClaudeTheme.background)
@@ -1907,6 +1921,11 @@ struct QuickPanelView: View {
 
     /// 启用或停用插件后首页形态可能改变。
     private func modeChanged() {
+        if !plugins.switcherEnabled {
+            if root == .switcher { root = .home }
+            if page.requiresSwitcher { show(.home) }
+        }
+        plugins.homeQueryChanged(empty: term.isEmpty)
         if !launcher {
             root = .home
             if page == .switcher { page = .home }
@@ -1943,7 +1962,7 @@ struct QuickPanelView: View {
                     .font(.system(size: 23, weight: .regular))
                     .focused($searchFocused)
                     .onSubmit { submitHome() }
-                    .accessibilityLabel(launcher ? "搜索插件、账号或操作" : "搜索账号、检查或操作")
+                    .accessibilityLabel(homePlaceholder)
             } else if page == .plugin, let plugin = plugins.active {
                 Label(plugin.title, systemImage: plugin.icon)
                     .font(.system(size: 11, weight: .semibold))
@@ -1979,6 +1998,7 @@ struct QuickPanelView: View {
     private var homePlaceholder: String {
         guard launcher else { return "搜索账号、检查或操作…" }
         if let target = plugins.clipTarget { return "回车打开「\(target.title)」，退格移除图片…" }
+        if !plugins.switcherEnabled { return recentApps == nil ? "搜索插件或操作…" : "搜索插件、应用或操作…" }
         return recentApps == nil ? "搜索插件、账号或操作…" : "搜索插件、应用、账号或操作…"
     }
 
@@ -2092,7 +2112,7 @@ struct QuickPanelView: View {
 
     private var matchesSwitcher: Bool { switcherMatches(term) }
     private func switcherMatches(_ term: String) -> Bool {
-        term.isEmpty || "Claude 切换器 账号切换 环境检查 安检 switcher".localizedCaseInsensitiveContains(term)
+        plugins.switcherEnabled && (term.isEmpty || "Claude 切换器 账号切换 环境检查 安检 switcher".localizedCaseInsensitiveContains(term))
     }
 
     private func switcherTile(selected: Bool) -> some View {
@@ -2465,12 +2485,13 @@ struct QuickPanelView: View {
     }
 
     private func switchAccount(_ account: String) {
+        guard plugins.switcherEnabled else { return }
         vm.switchTo(account)
         revealSwitcher()
     }
 
     private func perform(_ action: QuickPanelAction) {
-        guard !guardSettings.isApplying else { return }
+        guard !guardSettings.isApplying, action == .update || plugins.switcherEnabled else { return }
         switch action {
         case .check: vm.refresh(); revealSwitcher()
         case .fix: vm.fixAll(); revealSwitcher()
@@ -2504,6 +2525,7 @@ struct QuickPanelView: View {
     }
 
     private func show(_ destination: QuickPanelPage) {
+        guard !destination.requiresSwitcher || plugins.switcherEnabled else { return }
         if destination != .plugin { plugins.close() }
         returnPlugin = nil
         // 从首页或「Claude 切换器」进入子页面时记住来处。
@@ -2603,7 +2625,8 @@ struct QuickPanelView: View {
             if let plugin = plugins.active { plugin.makeView(query: $plugins.query) }
         case .plugins:
             PluginManagerView(host: plugins) { id in
-                if let plugin = plugins.plugin(id) { open(plugin) }
+                if id == PluginHost.switcherID { show(.switcher) }
+                else if let plugin = plugins.plugin(id) { open(plugin) }
             }
         case .models:
             if let ai = plugins.ai { AISettingsView(service: ai) }
@@ -2723,21 +2746,25 @@ struct QuickPanelView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            Image(systemName: "lock.shield").font(.system(size: 10))
-            Text("硬性安全项必须通过 · 灰色表示已跳过").font(.system(size: 10))
+            if plugins.switcherEnabled {
+                Image(systemName: "lock.shield").font(.system(size: 10))
+                Text("硬性安全项必须通过 · 灰色表示已跳过").font(.system(size: 10))
+            }
             Spacer()
             // 插件管理是面板的全局入口；首页已有「管理插件」图标，这里只在其他页面提供。
             if !plugins.plugins.isEmpty && page != .plugins && !(launcher && page == .home) {
                 Button("管理插件") { showPluginManager() }
                     .buttonStyle(.plain).font(.system(size: 10))
-                    .help(plugins.enabled.isEmpty ? "尚未启用插件" : "已启用 \(plugins.enabled.count) 个插件")
+                    .help(plugins.enabledIDs.isEmpty ? "尚未启用插件" : "已启用 \(plugins.enabledIDs.count) 个插件")
             }
-            Button("AI 配置") { show(.ai) }
-                .buttonStyle(.plain).font(.system(size: 10))
-            Button { show(.about) } label: {
-                Image(systemName: "info.circle").font(.system(size: 12))
+            if plugins.switcherEnabled {
+                Button("AI 配置") { show(.ai) }
+                    .buttonStyle(.plain).font(.system(size: 10))
+                Button { show(.about) } label: {
+                    Image(systemName: "info.circle").font(.system(size: 12))
+                }
+                .buttonStyle(.plain).help("安全防护说明").accessibilityLabel("安全防护说明")
             }
-            .buttonStyle(.plain).help("安全防护说明").accessibilityLabel("安全防护说明")
             if page != .home {
                 Button("返回首页") { show(.home) }.buttonStyle(.plain).font(.system(size: 10))
             }
@@ -3459,7 +3486,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         }
         showMainWindow()
         // 首页是功能入口：启动不做 14 项检查，进入「Claude 切换器」时再检查。
-        vm.start(audit: !plugins.launcher)
+        vm.start(audit: !plugins.launcher, loadAccounts: plugins.switcherEnabled)
         if let flag = CommandLine.arguments.firstIndex(of: "--update-token"),
            CommandLine.arguments.indices.contains(flag + 1) {
             vm.acknowledgeUpdate(token: CommandLine.arguments[flag + 1])
@@ -3469,6 +3496,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     private func observeModel() {
         guard !installedObservers else { return }
         installedObservers = true
+        plugins.$enabledIDs.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.updateStatusItem()
+        }.store(in: &subscriptions)
         vm.$phase.receive(on: RunLoop.main).sink { [weak self] phase in
             guard let self = self else { return }
             if phase == .checking { self.auditInFlight = true }
@@ -3496,7 +3526,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     func updateStatusItem() {
         let snapshot = WidgetStatusSnapshot.capture(vm, checkedAt: checkedAt)
-        if let button = statusItem?.button {
+        if plugins.switcherEnabled, let button = statusItem?.button {
             let account = snapshot.currentAccount == "none" ? "—" : snapshot.currentAccount
             button.title = " \(account) · \(snapshot.menuSummary)"
             button.image = NSImage(systemSymbolName: snapshot.symbol, accessibilityDescription: "Claude 切换器")
@@ -3506,6 +3536,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             let shortcut = preferences.shortcut?.label ?? "点击"
             button.toolTip = "Claude 切换器 · 最近检查：\(snapshot.menuSummary)\n\(shortcut) 呼出；右键显示菜单"
             button.setAccessibilityLabel("Claude 切换器，账号 \(account)，最近检查 \(snapshot.menuSummary)")
+        } else if let button = statusItem?.button {
+            button.title = ""
+            button.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: "快捷面板")
+            button.image?.isTemplate = true
+            button.toolTip = "呼出快捷面板 · 右键显示菜单"
+            button.setAccessibilityLabel("快捷面板")
         }
         widgetPublisher?.publish(snapshot)
     }
@@ -3521,8 +3557,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 menu.addItem(entry)
             }
             item("呼出快捷面板", #selector(menuOpen))
-            item("重新检查", #selector(menuRefresh), enabled: !vm.isBusy && !guardSettings.isApplying)
-            item("检查设置", #selector(menuSettings))
+            if plugins.switcherEnabled {
+                item("重新检查", #selector(menuRefresh), enabled: !vm.isBusy && !guardSettings.isApplying)
+                item("检查设置", #selector(menuSettings))
+            }
             item("检查更新与快捷键", #selector(menuUpdate))
             menu.addItem(.separator())
             item("退出 Claude 切换器", #selector(menuQuit), enabled: vm.canQuit && !guardSettings.isApplying)
@@ -3536,7 +3574,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
     func menuDidClose(_ menu: NSMenu) { statusItem?.menu = nil }
     @objc private func menuOpen() { showMainWindow() }
     func recheckFromMenu() {
-        guard !guardSettings.isApplying else { return }
+        guard plugins.switcherEnabled, !guardSettings.isApplying else { return }
         vm.refresh(); vm.showSwitcherRequest = true; showMainWindow()
     }
     @objc private func menuRefresh() { recheckFromMenu() }
@@ -3586,7 +3624,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     func showMainWindow() {
         vm.prepareToShow()
-        vm.refreshAccountStatus()
+        if plugins.switcherEnabled { vm.refreshAccountStatus() }
         plugins.panelWillShow()
         if mainWindow == nil {
             let panel = QuickAccessPanel(contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),

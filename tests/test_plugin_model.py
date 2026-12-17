@@ -46,7 +46,8 @@ SCENARIOS = (
     "panel_grid_moves", "host_home_keys", "host_clipboard_peek", "panel_keys_open_entries",
     "ocr_handoff",
     "translate_detect", "translate_idle_no_io", "translate_flow", "translate_failures_and_stale",
-    "panel_translate_claim",
+    "panel_translate_claim", "translate_clipboard", "translate_clipboard_priority",
+    "todo_rich_text", "todo_rich_editor", "convert_idle_no_io", "convert_batch", "convert_files", "convert_webp",
 )
 
 
@@ -106,7 +107,7 @@ class PluginIsolationStaticTests(unittest.TestCase):
     def test_live_registry_is_the_only_wiring(self):
         main = (PROJECT / "app/main.swift").read_text(encoding="utf-8")
         self.assertEqual(main.count("plugins = .live()"), 1, "只有正式入口登记真实插件")
-        for name in ("JiraPlugin", "TinyPNGPlugin", "TinyClient", "OCRPlugin", "VisionOCRRecognizer",
+        for name in ("ImageConvertPlugin", "ConversionIO", "JiraPlugin", "TinyPNGPlugin", "TinyClient", "OCRPlugin", "VisionOCRRecognizer",
                      "JSONEditorPlugin", "FileJSONHistoryStore", "TodoPlugin", "FileTodoStore", "TodoAI",
                      "TranslatePlugin", "TranslateAI", "TranslateText", "SystemPanelClipboard",
                      "URLSessionAITransport", "SpotlightAppCatalog", "KeychainSecretStore"):
@@ -120,7 +121,7 @@ class PluginIsolationStaticTests(unittest.TestCase):
             self.assertNotIn(forbidden, source, f"TinyPNG 插件不得使用非官方通道：{forbidden}")
 
     def test_local_plugins_have_no_network_or_script_engine(self):
-        for name in ("OCRPlugin.swift", "JSONEditorPlugin.swift"):
+        for name in ("OCRPlugin.swift", "JSONEditorPlugin.swift", "ImageConvertPlugin.swift"):
             source = (PROJECT / "app/plugins" / name).read_text(encoding="utf-8")
             for forbidden in ("URLSession", "URLRequest", "NWConnection", "CFNetwork", "WKWebView",
                               "JavaScriptCore", "JSContext", "NSAppleScript"):
@@ -226,7 +227,7 @@ class PluginIsolationStaticTests(unittest.TestCase):
         self.assertIn("var launcher: Bool { !plugins.isEmpty }", host, "首页形态不得再取决于是否启用了插件")
         main = (PROJECT / "app/main.swift").read_text(encoding="utf-8")
         self.assertIn("private var launcher: Bool { plugins.launcher }", main)
-        self.assertIn("vm.start(audit: !plugins.launcher)", main, "首页为功能入口时启动不做 14 项检查")
+        self.assertIn("vm.start(audit: !plugins.launcher, loadAccounts: plugins.switcherEnabled)", main, "首页为功能入口时启动不做 14 项检查")
         update = main.index('detailIntro("检查新版本"')
         self.assertIn("shortcutSettings", main[update:update + 600], "呼出快捷键的设置在「检查更新」页")
         settings = main.index("private var settingsContent: some View")

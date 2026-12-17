@@ -710,3 +710,36 @@ final class MemoryPanelClipboard: PanelClipboard {
         return held
     }
 }
+
+final class MemoryTranslateClipboard: TranslateClipboard {
+    var text: String? { didSet { count += 1 } }
+    private var count = 0
+    private(set) var touches = 0
+    private(set) var reads = 0
+    var changeCount: Int { touches += 1; return count }
+    func plainText() -> String? { reads += 1; return text }
+}
+
+/// 仅模拟图片列表、另存与定位，不访问文件、系统剪贴板或访达。
+final class MemoryConversion {
+    let folder = URL(fileURLWithPath: "/demo", isDirectory: true)
+    var fail = false
+    var delay: UInt64 = 0
+    var touches = 0
+    var io: ConversionIO {
+        ConversionIO(choose: {
+            self.touches += 1
+            return ["示例.png", "插图.jpg"].map { self.folder.appendingPathComponent($0) }
+        }, paste: {
+            self.touches += 1
+            return [.clipboard(Data([1, 2]))]
+        }, folder: {
+            self.touches += 1
+            return self.folder
+        }, convert: { input, _, to, directory in
+            if self.delay > 0 { try? await Task.sleep(nanoseconds: self.delay) }
+            if self.fail && input.name == "插图.jpg" { throw ConversionFailure.encode }
+            return directory.appendingPathComponent(input.name).deletingPathExtension().appendingPathExtension(to.suffix)
+        }, reveal: { _ in self.touches += 1 })
+    }
+}

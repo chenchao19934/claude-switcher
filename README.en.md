@@ -22,7 +22,7 @@ Before Claude is launched or an account is switched through the app, it runs a 1
 
 ## Screenshots
 
-The macOS app is a quick-launch panel, summoned from the menu bar or with `⌃⌥Space`. Its home is a launcher: three tiles are always there — "Claude 切换器" (the switcher), "管理插件" (Manage Plugins) and "检查更新" (Check for Updates) — and enabled plugins sit beside them.
+The macOS app is a quick-launch panel, summoned from the menu bar or with `⌃⌥Space`. The launcher starts with two tiles, "管理插件" (Manage Plugins) and "检查更新" (Check for Updates). Enable "Claude 切换器" (the switcher) in Manage Plugins to access account and audit controls.
 
 ![Launcher home of the macOS panel (isolated demo)](docs/screenshot.png)
 
@@ -30,7 +30,7 @@ The 14-point audit starts when you open "Claude 切换器", which holds the audi
 
 ![The switcher page: audit result, accounts and actions (isolated demo)](docs/images/macos-switcher-page.png)
 
-Both screenshots come from the app's isolated demo. Audit results, accounts, plugin data and the recent-apps list are fake; they show the interaction only and do not mean a real environment passed the audit. The home screenshot has all six plugins and the recent-apps row turned on; on a fresh install plugins are disabled, recent apps is off, and the home shows only the three permanent tiles.
+Both screenshots come from the app's isolated demo. Audit results, accounts, plugin data and the recent-apps list are fake; they show the interaction only and do not mean a real environment passed the audit. The home screenshot shows an earlier demo with the switcher, six plugins and recent apps enabled. A fresh install shows only the two permanent tiles.
 
 ## Features
 
@@ -53,8 +53,8 @@ Both screenshots come from the app's isolated demo. Audit results, accounts, plu
 
 ### App and tools
 
-- **Native menu bar app** — SwiftUI/AppKit, compiled directly with `swiftc`, with no third-party UI dependencies. The menu bar shows the current account and the latest audit result; the panel's shortcut can be changed on the update page.
-- **Deferred audit** — opening the panel reads local account state only. The audit runs when you enter the switcher or the check list (at most once per 60 seconds), a lightweight proxy-core/TUN check runs every 10 seconds in the background, and launching Claude or switching accounts always re-runs the full audit regardless of what the home showed.
+- **Native menu bar app** — SwiftUI/AppKit, compiled directly with `swiftc`, with no third-party UI dependencies. With the switcher enabled, the menu bar shows the current account and the latest audit result; the panel's shortcut can be changed on the update page.
+- **Deferred audit** — opening the panel reads local account state only when the switcher is enabled. The audit runs when you enter the switcher or the check list (at most once per 60 seconds), a lightweight proxy-core/TUN check runs every 10 seconds in the background, and launching Claude or switching accounts always re-runs the full audit regardless of what the home showed.
 - **In-app updates** — the update page downloads the CI-built release for this Mac's architecture from this repository's latest stable release, verifies the SHA-256 manifest, version, architecture, app signature and inner artifacts, then replaces the app, core script and STUN probe in a user-level transaction. It rolls back if file verification, replacement or the restart handshake fails. Updating never runs the 14-point audit and never launches Claude; a successful update does not mean the environment passed. A user-level launchd agent also runs `update --auto` every 12 hours for the core script, the probe and the update component; that path does not replace the app.
 - **Check settings and diagnostics** — a redacted client log and an exportable diagnostics archive that contains no accounts, IP addresses, credentials or proxy configuration.
 - **Inspection tools** — `fingerprint` (regional fonts, GPU, virtual machine), `cli-info` (read-only Claude Code install check), `open-safe <url>` (a disposable isolated browser profile that refuses to open without the proxy), and `diagnose-proxy` (transport check of the Claude web and API endpoints through an explicitly given proxy, without reading account data).
@@ -67,10 +67,12 @@ The panel ships with built-in, launcher-style plugins. They are compiled into th
 
 - **Jira 任务 (Jira)** — lists the issues and bugs assigned to you, filters them by status and transitions them; "recently viewed" is paged and loads more as you scroll. Connects with an Atlassian email and API token; the token is stored only in the login keychain.
 - **TinyPNG** — batch-compresses PNG/JPG/WebP files or folders you drop in, and lets you copy the results or overwrite the originals. A native port of the uTools plugin of the same name that talks only to the official Tinify API (bring your own free API key); images are uploaded to `api.tinify.com` only after you add them.
+- **Claude 切换器 (Switcher)** is an optional host-managed entry. Enable it once after upgrading. Disabling hides account and audit controls while monitoring and the system daemons keep running.
+- **图片格式转换 (Image converter)** batch-converts static images locally, including PNG to WebP. Drag, select or paste images and choose a destination folder. Existing names get a numbered suffix. No key or upload is needed.
 - **OCR 文字识别 (OCR)** — extracts text from images and recognizes an image already on the clipboard when you open it. It runs on-device with Apple's Vision framework: nothing is uploaded and no key is needed. With OCR enabled, copying an image and summoning the panel shows its thumbnail in the search field and preselects OCR, so Return starts recognition. The panel only reads the clipboard to build an in-memory thumbnail, and this can be turned off in "管理插件". When AI Translate is enabled, a "翻译" (Translate) button hands the recognized text to it.
 - **JSON 编辑器 (JSON editor)** — formats, validates (with line and column), minifies, sorts keys, escapes and filters by path, entirely offline. A history sidebar is recorded when you leave the plugin, hide the panel or quit, and is stored as plain text in `~/Library/Application Support/claude-switcher/plugins/json/history.json` (owner-only); entries can be deleted or cleared from the sidebar.
-- **待办 (Todo)** — grouped to-do lists, stored as plain text in `~/Library/Application Support/claude-switcher/plugins/todo/todos.json` (owner-only). It can ask an AI model to turn pasted text into to-dos or to write a daily, weekly or monthly report; a model is called only after you press Generate.
-- **AI 翻译 (AI Translate)** — translates text into a chosen language (Chinese ⇄ English automatically by default). Type `fy some text` or `翻译 some text` on the home and press Return to go straight to it, or continue from an OCR result. The source text is sent to your configured provider only when you start a translation, and nothing is stored. Unlike the uTools plugin that inspired it, it does not type into other apps (that would need Accessibility permission) — copy and paste instead.
+- **待办 (Todo)** — grouped to-do lists with multiline text, bold, italics, underline and strikethrough. Tasks and styles are stored in plain text in `~/Library/Application Support/claude-switcher/plugins/todo/todos.json` (owner-only). It can ask an AI model to turn pasted text into to-dos or to write a daily, weekly or monthly report; a model is called only after you press Generate.
+- **AI 翻译 (AI Translate)** — translates text into a chosen language (Chinese ⇄ English automatically by default). On opening or recalling the panel, optional clipboard autofill inserts new text without sending it or replacing manual drafts. Type `fy some text` or `翻译 some text` on the home and press Return to go straight to it, or continue from an OCR result. The source text is sent to your configured provider only when you start a translation, and nothing is stored. Unlike the uTools plugin that inspired it, it does not type into other apps (that would need Accessibility permission) — copy and paste instead.
 
 Two optional features come with the plugin framework:
 
@@ -118,7 +120,7 @@ bash scripts/package-macos.sh 1.0.0
 ## Usage
 
 1. Open **Claude切换器** from the Desktop, click the menu bar status, or press `⌃⌥Space`. The home is the launcher; opening it does not run the audit.
-2. Open "Claude 切换器". The 14 checks run, and the A–D account cards appear. Choose an account to launch Claude or switch; the audit runs again each time and every blocking check must pass. If a blocking check is red, open the check list and use the one-click repair.
+2. Enable "Claude 切换器" in "管理插件" and open it. The 14 checks run, and the A–D account cards appear. Choose an account to launch Claude or switch; the audit runs again each time and every blocking check must pass. If a blocking check is red, open the check list and use the one-click repair.
 3. Sign in once for each additional slot (B, C, D); later switches keep the sessions independent.
 4. After changing to a node in another country, run `~/.local/bin/claude-switch.sh set-region`.
 5. To use a plugin, enable it in "管理插件" on the home.

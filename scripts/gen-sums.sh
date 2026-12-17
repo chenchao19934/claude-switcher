@@ -11,6 +11,7 @@ shasum -a 256 \
     app/plugins/JiraPlugin.swift \
     app/plugins/TinyPNGPlugin.swift \
     app/plugins/OCRPlugin.swift \
+    app/plugins/ImageConvertPlugin.swift \
     app/plugins/JSONEditorPlugin.swift \
     app/plugins/TodoPlugin.swift \
     app/plugins/TranslatePlugin.swift \

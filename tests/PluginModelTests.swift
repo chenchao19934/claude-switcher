@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import AppKit
 import SwiftUI
 import Combine
@@ -323,6 +324,7 @@ private final class TodoFixture {
 private final class TranslateFixture {
     let ai: AIFixture
     let service: AIService
+    let board = MemoryTranslateClipboard()
     var failCopy = false
     private(set) var copied: [String] = []
     let suite = "claude-switcher-plugin-tests-\(UUID().uuidString)"
@@ -340,9 +342,10 @@ private final class TranslateFixture {
     func plugin() -> TranslatePlugin {
         TranslatePlugin(ai: service, copier: { [unowned self] text in
             guard !self.failCopy else { return false }
+            self.board.text = text
             self.copied.append(text)
             return true
-        }, preferences: defaults)
+        }, preferences: defaults, clipboard: board)
     }
 
     func entered() -> TranslatePlugin {
@@ -439,6 +442,12 @@ struct PluginModelTests {
                 defaults.set(["probe", "removed-plugin"], forKey: PluginHost.enabledKey)
                 let third = PluginHost(plugins: [ProbePlugin(id: "probe", title: "探针")], defaults: defaults)
                 try expect(third.enabledIDs == ["probe"], "已不存在的插件标识应被忽略")
+                try expect(!third.switcherEnabled, "旧偏好不影响其他插件，切换器默认关闭")
+                third.setEnabled(PluginHost.switcherID, true)
+                let fourth = PluginHost(plugins: [ProbePlugin(id: "probe", title: "探针")], defaults: defaults)
+                try expect(fourth.switcherEnabled && fourth.enabledIDs == ["probe", "switcher"], "内置切换器开关应持久化")
+                fourth.setEnabled(PluginHost.switcherID, false)
+                try expect(defaults.stringArray(forKey: PluginHost.enabledKey) == ["probe"], "关闭切换器不影响其他插件")
             case "host_open_close":
                 let probe = ProbePlugin(id: "probe", title: "探针")
                 let other = ProbePlugin(id: "other", title: "另一个")
@@ -2934,10 +2943,8 @@ struct PluginModelTests {
                 try expect(delegate.mainWindow?.isVisible == true && host.homeVisible && host.clip == nil && host.selection == nil,
                            "面板显示首页；剪贴板里没有图片时没有默认选择")
                 try expect(!host.handleHomeKey(.enter), "没有选中条目时回车交还给搜索框")
-                // 首页图标依次为：Claude 切换器、探针、OCR 文字识别、管理插件、检查更新。
+                // 首页图标依次为：探针、OCR 文字识别、管理插件、检查更新。
                 try expect(host.handleHomeKey(.right), "首页应处理方向键")
-                try spin { host.selection == "switcher" }
-                _ = host.handleHomeKey(.right)
                 try spin { host.selection == "plugin:probe" }
                 _ = host.handleHomeKey(.right)
                 try spin { host.selection == "plugin:ocr" }
@@ -3174,6 +3181,201 @@ struct PluginModelTests {
                 plugin.translate()
                 try spin { !plugin.translating }
                 try expect(f.ai.transport.calls.last?.system == "译成英文，口语化" && plugin.result == "second", "调用时使用用户修改后的规则")
+            case "convert_idle_no_io":
+                let fixture = MemoryConversion()
+                let plugin = ImageConvertPlugin(io: fixture.io)
+                let board = MemoryPanelClipboard()
+                let host = PluginHost(plugins: [plugin], defaults: nil, clipboard: board)
+                board.putImage()
+                host.panelWillShow()
+                try expect(!host.open(plugin.id) && host.matching("webp").isEmpty && board.touches == 0, "未启用时不能访问")
+                host.setEnabled(plugin.id, true)
+                plugin.choose(); plugin.paste(); plugin.start(); plugin.submit(query: "/demo/p.png")
+                host.panelWillShow()
+                try expect(host.matching("webp").count == 1 && plugin.jobs.isEmpty && fixture.touches == 0, "进入前不访问任何输入")
+                try expect(host.open(plugin.id) && host.keepsPanelOpen && plugin.jobs.count == 1 && fixture.touches == 1,
+                           "从图片提示进入后才读取剪贴板")
+                host.setEnabled(plugin.id, false)
+                try expect(plugin.jobs.isEmpty && host.activeID == nil && !host.keepsPanelOpen, "关闭插件后释放图片和面板")
+            case "convert_batch":
+                let fixture = MemoryConversion()
+                let plugin = ImageConvertPlugin(io: fixture.io)
+                plugin.activate(query: "")
+                plugin.choose(); plugin.choose()
+                try expect(plugin.jobs.count == 2 && plugin.to == .webp, "按路径去重，默认输出 WebP")
+                fixture.fail = true
+                plugin.start()
+                try spin { !plugin.busy }
+                try expect(plugin.finished == 1 && plugin.jobs[1].error != nil, "部分失败不影响其他文件")
+                let saved = plugin.jobs[0].output
+                fixture.fail = false
+                plugin.start()
+                try spin { !plugin.busy }
+                try expect(plugin.finished == 2 && plugin.jobs[0].output == saved && plugin.jobs[1].error == nil, "只重试未完成的文件")
+                plugin.select(source: .auto, output: .png)
+                try expect(plugin.finished == 0 && plugin.to == .png, "更换目标后可以重新转换")
+                fixture.delay = 200_000_000
+                plugin.start()
+                pump(0.04)
+                plugin.cancel()
+                pump()
+                try expect(!plugin.busy && plugin.finished == 0, "取消后丢弃迟到结果")
+                plugin.add((1...60).map { .file(fixture.folder.appendingPathComponent("\($0).jpg")) })
+                try expect(plugin.jobs.count == 50 && !plugin.message.isEmpty, "限制队列长度")
+                plugin.clear()
+                try expect(plugin.jobs.isEmpty && plugin.message.isEmpty, "清除输入和结果")
+            case "convert_files":
+                let f = try OCRFixture()
+                defer { f.cleanup() }
+                let original = OCRSample.png()
+                let file = try f.file("示例.png", original)
+                let data = try ImageConversion.read(.file(file))
+                try expect(data == original, "按原样读取图片")
+                let url = try ImageConversion.export(Data([1]), name: file.lastPathComponent, to: .png, in: f.root)
+                try expect(try url.lastPathComponent == "示例 (1).png" && Data(contentsOf: file) == original,
+                           "另存不能覆盖已有原图")
+                let link = f.root.appendingPathComponent("链接.png")
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+                try expect((try? ImageConversion.read(.file(link))) == nil, "拒绝符号链接")
+                try expect((try? ImageConversion.encode(data, from: .jpg, to: .png)) == nil, "不按扩展名猜测格式")
+                try expect((try? ImageConversion.encode(Data([1]), from: .auto, to: .webp)) == nil, "损坏输入拒绝转换")
+                for format in [ConversionFormat.png, .jpg, .webp, .gif, .bmp, .tiff] {
+                    let bytes = try ImageConversion.encode(data, from: .auto, to: format)
+                    guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+                          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                        throw TestFailure(description: "无法读取转换后的 \(format)")
+                    }
+                    try expect(CGImageSourceGetType(source) as String? == format.identifier && image.width == 48 && image.height == 24,
+                               "实际输出格式与尺寸错误 \(format)")
+                }
+                let wide = OCRSample.png(width: 16384, height: 1)
+                do {
+                    _ = try ImageConversion.encode(wide, from: .png, to: .webp)
+                    throw TestFailure(description: "不能生成系统无法解码的超宽 WebP")
+                } catch ConversionFailure.webpSize {}
+                let maxWidth = try ImageConversion.encode(OCRSample.png(width: 16383, height: 1), from: .png, to: .webp)
+                try expect(CGImageSourceCreateWithData(maxWidth as CFData, nil).flatMap {
+                    CGImageSourceCreateImageAtIndex($0, 0, nil)
+                }?.width == 16383, "WebP 最大有效宽度可解码")
+                if ConversionFormat.outputs.contains(.ico) {
+                    let icon = try ImageConversion.encode(data, from: .png, to: .ico)
+                    guard let decoded = CGImageSourceCreateWithData(icon as CFData, nil),
+                          let image = CGImageSourceCreateImageAtIndex(decoded, 0, nil) else {
+                        throw TestFailure(description: "矩形图片也应能转换为 ICO")
+                    }
+                    try expect(image.width == 48 && image.height == 48, "非正方形原图应居中放到标准尺寸图标中")
+                }
+            case "convert_webp":
+                // 透明、半透明、不同前缀长度的绿色值、重复行和长于 4096 像素的色块。
+                let width = 257, height = 30
+                let space = CGColorSpace(name: CGColorSpace.sRGB)!
+                func canvas() -> CGContext {
+                    CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                              space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                }
+                let source = canvas()
+                for green in 0...255 {
+                    source.setFillColor(red: 1, green: CGFloat(green) / 255, blue: 0, alpha: 1)
+                    source.fill(CGRect(x: green, y: 0, width: 1, height: 2))
+                }
+                source.setFillColor(red: 0, green: 0, blue: 1, alpha: 0.5)
+                source.fill(CGRect(x: 13, y: 4, width: 23, height: 4))
+                let png = NSMutableData()
+                let writer = CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil)!
+                CGImageDestinationAddImage(writer, source.makeImage()!, nil)
+                try expect(CGImageDestinationFinalize(writer), "创建源图")
+                let bytes = try ImageConversion.encode(png as Data, from: .png, to: .webp)
+                let decoded = try ImageConversion.encode(bytes, from: .webp, to: .png)
+                let image = CGImageSourceCreateImageAtIndex(CGImageSourceCreateWithData(decoded as CFData, nil)!, 0, nil)!
+                let destination = canvas()
+                destination.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+                try expect(memcmp(source.data!, destination.data!, width * height * 4) == 0,
+                           "WebP 往返应保留像素颜色、方向与透明度")
+            case "todo_rich_text":
+                let f = try TodoFixture(.data(TodoFixture.sample))
+                let plugin = f.entered()
+                let content = NSMutableAttributedString(string: "🌿 第一行\n下一行", attributes: TodoSpan.attributes(0))
+                let range = (content.string as NSString).range(of: "第一行")
+                content.setAttributes(TodoSpan.attributes(15), range: range)
+                content.addAttribute(.link, value: "https://example.com", range: range)
+                try expect(plugin.saveRich(content, editing: nil), "新建富文本任务")
+                let saved = f.entered()
+                let item = saved.items[0]
+                try expect(item.text == content.string && item.styles == [TodoSpan(start: range.location, length: range.length, flags: 15)],
+                           "中文、表情、换行和样式区间都应保留")
+                try expect(saved.visible("下一行").count == 1 && item.editableText.attribute(.link, at: range.location, effectiveRange: nil) == nil,
+                           "能按纯文本搜索，不存链接属性")
+                try expect(TodoSpan.extract(item.editableText) == item.styles && item.displayText.runs.count == 3,
+                           "四种样式可组合，编辑、展示一致")
+                let encoded = try JSONEncoder().encode(item)
+                let decoded = try JSONDecoder().decode(TodoItem.self, from: encoded)
+                try expect(decoded == item && !String(decoding: encoded, as: UTF8.self).contains("example.com"), "只持久化白名单样式")
+                saved.toggle(item.id)
+                try expect(saved.saveRich(NSAttributedString(string: "修改\n后"), editing: item.id)
+                           && saved.items[0].styles == nil && saved.items[0].done && saved.items[0].created == item.created,
+                           "清除格式不改变完成状态或创建时间")
+                try expect(!saved.saveRich(NSAttributedString(string: String(repeating: "字", count: 501)), editing: item.id)
+                           && saved.items[0].text == "修改\n后", "超长富文本不截断、不覆盖")
+                var unsafe = item
+                unsafe.styles = [TodoSpan(start: 1, length: Int.max, flags: 15), TodoSpan(start: -1, length: 2, flags: 3)]
+                try expect(TodoSpan.extract(unsafe.editableText) == nil, "跳过损坏的样式区间")
+            case "todo_rich_editor":
+                _ = NSApplication.shared
+                let draft = TodoDraft(item: nil, text: "甲乙\n丙")
+                let selection = NSRange(location: 1, length: 1)
+                draft.view.setSelectedRange(selection)
+                draft.view.toggle(.bold); draft.view.toggle(.italic); draft.view.toggle(.underline)
+                try expect(TodoSpan.extract(draft.view.attributedString()) == [TodoSpan(start: 1, length: 1, flags: 7)],
+                           "工具栏只格式化选中文字")
+                draft.view.toggle(nil)
+                try expect(draft.view.string == "甲乙\n丙" && TodoSpan.extract(draft.view.attributedString()) == nil, "清除格式保留内容")
+            case "translate_clipboard":
+                let f = try TranslateFixture()
+                f.board.text = "Hello\nworld"
+                let plugin = f.plugin()
+                let host = PluginHost(plugins: [plugin], defaults: nil)
+                host.setEnabled(plugin.id, true)
+                host.panelWillShow()
+                try expect(f.board.touches == 0, "首页不读取文字剪贴板")
+                host.open(plugin.id)
+                try expect(plugin.source == f.board.text && f.board.reads == 1 && f.ai.transport.calls.isEmpty,
+                           "进入后自动填入剪贴板，不自动发送")
+                plugin.clear()
+                host.panelWillShow()
+                try expect(plugin.source.isEmpty && f.board.reads == 1, "清空后相同内容不反复填入")
+                f.board.text = "新内容"
+                host.panelWillShow()
+                try expect(plugin.source == "新内容", "重新呼出填入新内容")
+                plugin.source = "正在编辑"
+                f.board.text = "其他文字"
+                host.close(); host.open(plugin.id)
+                try expect(plugin.source == "正在编辑" && f.board.reads == 2, "不覆盖手写草稿")
+                plugin.setAutoFill(false)
+                let touches = f.board.touches
+                let again = f.entered()
+                try expect(!again.autoFill && again.source.isEmpty && f.board.touches == touches, "关闭后不再访问剪贴板，偏好保留")
+                f.board.text = String(repeating: "a", count: 20_001)
+                again.setAutoFill(true)
+                try expect(again.source.isEmpty && f.ai.transport.calls.isEmpty, "过长文案不自动带入")
+            case "translate_clipboard_priority":
+                let f = try TranslateFixture()
+                f.board.text = "不要发送"
+                f.ai.transport.reply = "译文"
+                let plugin = f.plugin()
+                let probe = ProbePlugin(id: "probe", title: "探针")
+                let host = PluginHost(plugins: [plugin, probe], defaults: nil)
+                host.setEnabled(plugin.id, true); host.setEnabled(probe.id, true)
+                host.open(plugin.id, query: "fy hello")
+                try spin { !plugin.translating }
+                try expect(plugin.source == "hello" && f.board.reads == 0, "直达文字优先")
+                host.open(probe.id)
+                try expect(host.handOff(text: "接收", from: probe.id, to: plugin.id), "支持交接")
+                try spin { !plugin.translating }
+                try expect(plugin.source == "接收" && f.board.reads == 0 && f.ai.transport.calls.map { $0.user } == ["hello", "接收"],
+                           "交接时不读取或发送剪贴板")
+                plugin.copy()
+                host.panelWillShow()
+                try expect(plugin.source == "接收" && f.board.reads == 0, "忽略自己写入的译文")
             case "panel_translate_claim":
                 _ = NSApplication.shared
                 let t = try TranslateFixture()
